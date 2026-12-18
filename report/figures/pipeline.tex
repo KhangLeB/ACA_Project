@@ -1,0 +1,257 @@
+% CV-Wally rv64imc_xq pipeline with the Xqnn extension (Xqmac8 / Xqrequant).
+% Drawn from the actual RTL: rtl/src/ieu/{xqnn,datapath,controller,regfile}.sv and
+% rtl/config/rv64imc_xq/config.vh (no caches: IROM/DTIM, no branch predictor).
+%
+% Standalone diagram:   pdflatex pipeline.tex            -> pipeline.pdf
+% PNG (needs ImageMagick/Ghostscript):  pdflatex -shell-escape pipeline.tex
+%   with the class option  [tikz,border=6pt,convert={density=300,outext=.png}]
+% Inside the report it is \input through the `standalone' package (preamble ignored).
+\documentclass[tikz,border=6pt]{standalone}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,calc}
+\begin{document}
+\begin{tikzpicture}[x=1cm,y=1cm,font=\sffamily\footnotesize,
+    >={Latex[length=1.6mm,width=1.2mm]}, line width=0.5pt, line cap=round]
+\tikzset{
+  blk/.style={draw, rounded corners=1.5pt, fill=white, align=center, inner sep=2pt},
+  xq/.style={blk, fill=orange!22, draw=orange!70!black},
+  xqs/.style={xq, font=\sffamily\scriptsize},
+  mem/.style={blk, fill=blue!10, draw=blue!50!black},
+  xqw/.style={draw=orange!80!black, line width=0.9pt},
+  preg/.style={fill=gray!55, draw=gray!70!black},
+  dot/.style={circle, fill, inner sep=0pt, minimum size=3pt},
+  xdot/.style={dot, fill=orange!80!black},
+  lbl/.style={font=\sffamily\scriptsize, inner sep=1pt},
+  xlbl/.style={lbl, text=orange!70!black},
+  ttl/.style={font=\sffamily\Large\bfseries},
+}
+% \XqMux[style]{name}{x}{y}{half height}: 2:1/3:1 multiplexer, wide side west.
+% Defines (name) centre and (name-o) output.
+\newcommand\XqMux[5][]{%
+  \filldraw[fill=white,#1] ({#3-0.25},{#4-#5}) -- ({#3+0.25},{#4-#5+0.22})
+     -- ({#3+0.25},{#4+#5-0.22}) -- ({#3-0.25},{#4+#5}) -- cycle;
+  \coordinate (#2) at (#3,#4);
+  \coordinate (#2-o) at ({#3+0.25},#4);
+}
+
+% ======================= stage titles
+\node[ttl] at (2.6,13.4)  {Fetch};
+\node[ttl] at (8.6,13.4)  {Decode};
+\node[ttl] at (16.1,13.4) {Execute};
+\node[ttl] at (22.9,13.4) {Memory};
+\node[ttl] at (26.7,13.4) {Writeback};
+
+% ======================= Xqnn unit container (drawn first, under the wires)
+\draw[orange!70!black, dashed, rounded corners=3pt, fill=orange!5]
+  (14.0,0.6) rectangle (20.35,5.45);
+\node[anchor=south west, font=\sffamily\scriptsize\bfseries, text=orange!50!black]
+  at (14.05,0.63) {Xqnn unit (xqnn.sv): combinational, 1 cycle in E};
+
+% ======================= Fetch
+\XqMux{pcm}{0.8}{7.0}{0.9}
+\node[blk, minimum width=0.9cm, minimum height=0.9cm] (pc) at (2.0,7.0) {\textbf{PC}};
+\node[mem, minimum width=2.2cm, minimum height=1.6cm] (irom) at (3.95,7.0)
+  {\textbf{Instruction}\\\textbf{memory (IROM)}\\8\,MB, 1-cycle\\no I-cache};
+\node[blk, minimum width=1.1cm] (pcp) at (3.95,4.6) {\textbf{+2 / +4}};
+\node[blk, dashed, draw=gray, text=gray!20!black, font=\sffamily\scriptsize] at (2.9,10.3)
+  {No branch predictor\\(BPRED\_SUPPORTED = 0):\\taken branches flush F, D};
+\draw[->] (pcm-o) -- (pc.west);
+\draw[->] (pc.east) -- (irom.west);
+\node[dot] at (2.65,7.0) {};
+\draw[->] (2.65,7.0) |- (pcp.west);
+\draw[->] (pcp.south) -- (3.95,3.8) -| (0.2,6.55) -- (0.55,6.55);
+\draw[->] (irom.east) -- (6.05,7.0);
+
+% ======================= Decode
+\node[blk, minimum width=1.7cm] (expand) at (6.9,7.0) {\textbf{Expand}\\16$\to$32 bit (C)};
+% controller
+\draw[fill=white, rounded corners=1.5pt] (8.1,9.7) rectangle (10.9,11.75);
+\node[align=center] at (9.5,11.3) {\textbf{Controller (decoder)}\\{\scriptsize opcode $\to$ control signals}};
+\node[xqs, minimum width=2.5cm] at (9.5,10.2)
+  {\textbf{new:} custom-0, f3 = 111\\f7 = 0 xqmac8, 1 xqreq};
+% register file
+\draw[fill=white, rounded corners=1.5pt] (8.2,3.4) rectangle (10.8,9.2);
+\node[align=center] at (9.5,8.72) {\textbf{Register file}\\32 $\times$ 64 bit};
+\node[lbl, anchor=west] at (8.25,8.0) {rs1 (a1)};
+\node[lbl, anchor=west] at (8.25,6.5) {rs2 (a2)};
+\node[xlbl, anchor=west] at (8.25,5.0) {\textbf{rd (a4)}};
+\node[xqs] at (10.1,5.0) {3rd read\\port};
+\node[lbl, anchor=west] at (8.25,4.0) {write (a3)};
+\node[blk, minimum width=2.6cm, minimum height=0.6cm] (immx) at (9.5,1.6) {\textbf{Immediate extend}};
+% instruction bus
+\draw (expand.east) -- (7.95,7.0);
+\node[dot] at (7.95,7.0) {};
+\draw (7.95,1.6) -- (7.95,10.6);
+\draw[->] (7.95,10.6) -- (8.1,10.6);
+\foreach \y in {8.0,6.5} {\node[dot] at (7.95,\y) {}; \draw[->] (7.95,\y) -- (8.2,\y);}
+\node[dot] at (7.95,5.0) {};
+\draw[->,xqw] (7.95,5.0) -- (8.2,5.0);
+\draw[->] (7.95,1.6) -- (immx.west);
+% register-file outputs
+\draw[->] (10.8,8.0) -- (12.25,8.0);
+\draw[->] (10.8,6.5) -- (12.25,6.5);
+\draw[->,xqw] (10.8,5.0) -- (12.25,5.0);
+\node[xlbl, above] at (11.15,5.0) {R3D};
+% controller -> Execute
+\draw (10.9,10.6) -- (11.8,10.6);
+\draw[->] (11.8,10.6) -- (12.35,10.6);
+\node[xlbl, anchor=west] at (12.38,10.6) {XqE};
+
+% ======================= Execute
+% forwarding multiplexers (centre input = register file, top = from M, bottom = from W)
+\XqMux{fa}{12.5}{8.0}{0.55}
+\XqMux{fb}{12.5}{6.5}{0.55}
+\XqMux[fill=orange!22,draw=orange!70!black]{fc}{12.5}{5.0}{0.55}
+\node[font=\sffamily\scriptsize\bfseries] at (12.52,8.0) {A};
+\node[font=\sffamily\scriptsize\bfseries] at (12.52,6.5) {B};
+\node[font=\sffamily\scriptsize\bfseries, text=orange!50!black] at (12.52,5.0) {C};
+% source muxes and ALU
+\XqMux{sa}{13.8}{7.8}{0.45}
+\XqMux{sb}{13.8}{6.7}{0.45}
+\filldraw[fill=white] (14.4,8.5) -- (15.8,7.75) -- (15.8,6.75) -- (14.4,6.0)
+   -- (14.4,7.0) -- (14.65,7.25) -- (14.4,7.5) -- cycle;
+\node[align=center] at (15.25,7.25) {\textbf{ALU}\\shifter};
+% operand A (ForwardedSrcAE)
+\draw[->] (fa-o) -- (13.55,8.0);
+\node[dot] at (13.0,8.0) {};
+\draw[->] (13.25,7.6) -- (13.55,7.6);
+\node[lbl, above] at (13.38,7.6) {PC};
+% operand B (ForwardedSrcBE)
+\draw[->] (fb-o) -- (13.55,6.5);
+\node[dot] at (13.15,6.5) {};
+% immediate
+\draw (immx.east) -- (13.35,1.6) -- (13.35,6.9);
+\draw[->] (13.35,6.9) -- (13.55,6.9);
+\node[lbl, right] at (13.35,1.35) {imm};
+\draw[->] (sa-o) -- (14.4,7.8);
+\draw[->] (sb-o) -- (14.4,6.7);
+% branch compare and MDU (stock)
+\node[blk] (cmp) at (14.8,10.6) {\textbf{Branch}\\\textbf{compare}};
+\draw[->] (13.0,8.0) -- (13.0,10.6) -- (cmp.west);
+\node[blk] (mdu) at (17.9,10.6) {\textbf{Multiply / divide unit}\\{\scriptsize stock MDU, mul result in M}};
+% ALU result, branch target
+\draw[->] (15.8,7.25) -- (17.75,7.25);
+\node[dot] at (16.05,7.25) {};
+\draw[->] (16.05,7.25) -- (16.05,12.65) -| (0.35,7.45) -- (0.55,7.45);
+\node[lbl, above] at (8.6,12.65) {branch / jump target};
+
+% ---- Xqnn datapath
+% SrcA / SrcB taps
+\draw (13.0,8.0) -- (13.0,2.4);
+\draw (13.15,6.5) -- (13.15,1.1);
+\node[xqs, minimum width=1.75cm, minimum height=0.8cm] (lm) at (15.2,4.2)
+  {\textbf{8 $\times$ int8$\cdot$int8}\\multipliers};
+\node[xqs, minimum width=1.5cm, minimum height=0.8cm] (at) at (17.1,4.2)
+  {\textbf{adder tree}\\$\Sigma$ of 8 (int32)};
+\node[xqs, minimum width=1.0cm, minimum height=0.8cm] (ac) at (18.95,4.2)
+  {\textbf{+ acc}\\sext 64};
+\node[xqs, minimum width=1.75cm, minimum height=0.8cm] (rm) at (15.2,2.2)
+  {\textbf{32$\times$32 multiply}\\acc$\,\cdot\,q_{\mathrm{fixed}}$};
+\node[xqs, minimum width=1.5cm, minimum height=0.8cm] (rs) at (17.1,2.2)
+  {\textbf{round, shift}\\$+2^{n-1},\ \gg n$};
+\node[xqs, minimum width=1.0cm, minimum height=0.8cm] (cl) at (18.95,2.2)
+  {\textbf{+zp,}\\\textbf{clamp}};
+\node[dot] at (13.0,4.4) {};
+\node[dot] at (13.15,4.0) {};
+\node[dot] at (13.15,2.0) {};
+\draw[->,xqw] (13.0,4.4)  -- ($(lm.west)+(0,0.2)$);
+\draw[->,xqw] (13.15,4.0) -- ($(lm.west)+(0,-0.2)$);
+\draw[->,xqw] (13.0,2.4)  -- ($(rm.west)+(0,0.2)$);
+\draw[->,xqw] (13.15,2.0) -- ($(rm.west)+(0,-0.2)$);
+\node[lbl, above] at (13.72,4.4) {rs1};
+\node[lbl, below] at (13.72,4.0) {rs2};
+\node[lbl, above] at (13.72,2.4) {rs1};
+\node[lbl, below] at (13.72,2.0) {rs2};
+% rs2 parameter fields for xqrequant
+\draw[xqw] (13.15,1.1) -- (18.95,1.1);
+\node[xdot] at (17.1,1.1) {};
+\draw[->,xqw] (17.1,1.1) -- (rs.south);
+\draw[->,xqw] (18.95,1.1) -- (cl.south);
+\node[lbl, right] at (17.1,1.4) {shift};
+\node[lbl, right] at (18.95,1.4) {zp, relu};
+\draw[->,xqw] (lm) -- (at);
+\draw[->,xqw] (at) -- (ac);
+\draw[->,xqw] (rm) -- (rs);
+\draw[->,xqw] (rs) -- (cl);
+% old rd = running sum (ForwardCE mux output)
+\draw[->,xqw] (fc-o) -- (18.95,5.0) -- (ac.north);
+\node[xlbl, above] at (16.1,5.0) {old rd: the running sum (SrcC)};
+% funct7[0] select and result mux
+\XqMux[fill=orange!22,draw=orange!70!black]{fm}{19.8}{3.2}{1.2}
+\node[lbl, rotate=90, text=orange!50!black] at (19.8,3.2) {funct7[0]};
+\draw[->,xqw] (ac.east) -- (19.55,4.2);
+\draw[->,xqw] (cl.east) -- (19.55,2.2);
+\draw[->,xqw] (fm-o) -- (20.2,3.2) -- (20.2,5.95) -- (17.45,5.95) -- (17.45,6.75) -- (17.75,6.75);
+\node[xlbl, above] at (18.9,5.95) {XqResultE};
+% XqE result mux, then IEU result mux (stock)
+\XqMux[fill=orange!22,draw=orange!70!black]{xm}{18.0}{7.0}{0.5}
+\node[xlbl, above] at (18.0,7.5) {XqE};
+\XqMux{im}{19.3}{6.8}{0.45}
+\draw[->] (xm-o) -- (19.05,7.0);
+\draw[->] (18.75,6.6) -- (19.05,6.6);
+\node[lbl, above] at (19.3,7.25) {link / imm};
+% store data
+\node[dot] at (13.15,5.65) {};
+\draw[->] (13.15,5.65) -- (21.6,5.65) |- (21.9,6.0);
+\node[lbl, above] at (15.0,5.65) {store data};
+
+% ======================= Memory
+\node[mem, minimum width=2.2cm, minimum height=1.6cm] (dtim) at (23.0,6.4)
+  {\textbf{Data memory}\\\textbf{(DTIM)}\\8\,MB, 1-cycle\\no D-cache};
+\node[blk] (csr) at (23.0,10.4)
+  {\textbf{CSRs, exceptions}\\{\scriptsize perf.\ counters: mcycle,}\\{\scriptsize minstret, stall HPMs}};
+\draw (im-o) -- (21.3,6.8);
+\node[dot] at (21.3,6.8) {};
+\draw[->] (21.3,6.8) -- (21.9,6.8);
+\node[lbl, above] at (21.62,6.8) {addr};
+\draw (21.3,6.8) -- (21.3,9.3);
+\node[dot] at (21.3,8.4) {};
+\draw[->] (21.3,8.4) -- (26.35,8.4);
+\node[lbl, above] at (23.0,8.4) {ALU / IEU result};
+\draw[->] (dtim.east) -- (26.35,6.4);
+\node[lbl, above] at (25.7,6.4) {load};
+\draw[->] (csr.east) -- (26.35,10.4);
+\draw (mdu.east) -- (21.1,10.6) -- (21.1,11.6);
+\draw[->] (21.1,11.6) -- (26.35,11.6);
+\node[lbl, above] at (23.0,11.6) {MDU result};
+% forwarded from M (IFResultM) to all three forwarding muxes
+\draw (21.3,9.3) -- (12.1,9.3) -- (12.1,5.3);
+\foreach \y in {8.3,6.8} {\node[dot] at (12.1,\y) {}; \draw[->] (12.1,\y) -- (12.25,\y);}
+\draw[->] (12.1,5.3) -- (12.25,5.3);
+\node[lbl, above] at (19.0,9.3) {forwarded from M};
+
+% ======================= Writeback
+\XqMux{wm}{26.6}{9.0}{3.0}
+\node[lbl, align=center] at (26.6,12.4) {select\\result};
+\draw (wm-o) -- (27.5,9.0) -- (27.5,-0.4) -- (7.7,-0.4) -- (7.7,4.0);
+\draw[->] (7.7,4.0) -- (8.2,4.0);
+\node[lbl, below] at (20.0,-0.4) {ResultW: write result back to rd};
+% forwarded from W (ResultW)
+\node[dot] at (11.95,-0.4) {};
+\draw (11.95,-0.4) -- (11.95,7.7);
+\draw[->] (11.95,7.7) -- (12.25,7.7);
+\foreach \y in {6.2,4.7} {\node[dot] at (11.95,\y) {}; \draw[->] (11.95,\y) -- (12.25,\y);}
+\node[lbl, below] at (10.3,-0.4) {forwarded from W};
+
+% ======================= pipeline registers (on top of the wires)
+\fill[preg] (5.45,0.2)  rectangle (5.75,12.0);  \node[lbl] at (5.6,12.25)  {F/D};
+\fill[preg] (11.45,0.2) rectangle (11.75,12.0); \node[lbl] at (11.6,12.25) {D/E};
+\fill[preg] (20.45,0.2) rectangle (20.75,12.0); \node[lbl] at (20.6,12.25) {E/M};
+\fill[preg] (24.75,0.2) rectangle (25.05,12.0); \node[lbl] at (24.9,12.25) {M/W};
+
+% ======================= hazard unit and legend
+\node[blk, text width=12.2cm, minimum height=1.0cm] at (13.5,-1.75)
+  {\textbf{Hazard unit: stalls, flushes and forwarding selects} (ForwardAE, ForwardBE)\\
+   \textcolor{orange!70!black}{\textbf{new:} ForwardCE forwards the old rd of xqmac8 from M or W;
+   MatchDE also compares RdD of a decoded xqmac8, so a load / mul / CSR read that produces the
+   accumulator stalls one cycle}};
+\node[xq, minimum width=0.6cm, minimum height=0.35cm] at (20.6,-1.45) {};
+\node[anchor=west] at (21.0,-1.45) {added for Xqmac8 / Xqrequant};
+\node[blk, minimum width=0.6cm, minimum height=0.35cm] at (20.6,-2.05) {};
+\node[anchor=west] at (21.0,-2.05) {stock CV-Wally (simplified)};
+\draw[xqw] (25.2,-1.45) -- (25.8,-1.45);
+\node[anchor=west] at (25.9,-1.45) {Xqnn datapath};
+\node[mem, minimum width=0.6cm, minimum height=0.35cm] at (25.5,-2.05) {};
+\node[anchor=west] at (25.9,-2.05) {IROM / DTIM};
+\end{tikzpicture}
+\end{document}

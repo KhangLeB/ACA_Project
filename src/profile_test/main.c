@@ -20,12 +20,14 @@
 #endif
 #define P_HW (P_DIM * P_DIM)
 
-static int8_t in_buf[P_MID * P_HW];
-static int8_t w_buf[P_MID * P_MID]; /* oversized: covers both cin*cout (1x1) and channels*9 (dw) */
+static int8_t in_buf[P_MID * P_HW] __attribute__((aligned(8)));
+static int8_t w_buf[P_MID * P_MID] __attribute__((aligned(8))); /* oversized: covers both cin*cout (1x1) and channels*9 (dw) */
+static int8_t wp_buf[P_MID * P_MID] __attribute__((aligned(8))); /* repacked weights (X2 experiment B) */
 static int32_t acc_buf[P_MID * P_HW];
 static int8_t out_buf[P_MID * P_HW];
 static int32_t qfixed_buf[P_MID];
 static int32_t shift_buf[P_MID];
+static int32_t bias_buf[P_MID]; /* zero */
 
 static void fill(void) {
     for (int i = 0; i < P_MID * P_HW; i++) in_buf[i] = (int8_t)(i * 3 + 7);
@@ -43,6 +45,37 @@ int main(void) {
     depthwise_conv3x3_int(in_buf, 0, w_buf, P_MID, P_DIM, P_DIM, acc_buf);
 #elif defined(BENCH_DEPTHWISE_B1)
     depthwise_conv3x3_int_b1(in_buf, 0, w_buf, P_MID, P_DIM, P_DIM, acc_buf);
+#elif defined(BENCH_DEPTHWISE_B2)
+    depthwise_conv3x3_int_b2(in_buf, 0, w_buf, P_MID, P_DIM, P_DIM, acc_buf);
+#elif defined(BENCH_DEPTHWISE_XQ)
+    depthwise_conv3x3_xq(in_buf, 0, w_buf, P_MID, P_DIM, P_DIM, acc_buf);
+#elif defined(BENCH_CONV1X1_B2)
+    conv1x1_int_requant(in_buf, 0, w_buf, P_CIN, P_MID, P_HW, bias_buf, qfixed_buf, shift_buf, 0, 1, out_buf);
+#elif defined(BENCH_CONV1X1_X1O)
+    conv1x1_xqmac_requant(in_buf, 0, w_buf, P_CIN, P_MID, P_HW, bias_buf, qfixed_buf, shift_buf, 0, 1, out_buf);
+#elif defined(BENCH_PK_PACKONLY)
+    conv1x1_pack_w4(w_buf, P_CIN, P_MID, wp_buf);
+    __asm__ volatile("" :: "r"(in_buf), "r"(w_buf), "r"(wp_buf), "r"(acc_buf), "r"(qfixed_buf), "r"(shift_buf) : "memory");
+#elif defined(BENCH_PK)
+    conv1x1_pack_w4(w_buf, P_CIN, P_MID, wp_buf);
+    conv1x1_xqmac_requant_pk(in_buf, 0, w_buf, wp_buf, P_CIN, P_MID, P_HW, bias_buf, qfixed_buf, shift_buf, 0, 1, out_buf);
+#elif defined(BENCH_BIASREQ_B2)
+    bias_requantize_per_channel(acc_buf, P_MID, P_HW, bias_buf, qfixed_buf, shift_buf, 0, 1, out_buf);
+#elif defined(BENCH_BIASREQ_X1O)
+    bias_requantize_per_channel_xq(acc_buf, P_MID, P_HW, bias_buf, qfixed_buf, shift_buf, 0, 1, out_buf);
+#elif defined(BENCH_RESIDUAL_B0)
+    for (int i = 0; i < P_CIN * P_HW; i++) {
+        int64_t v = multiply_by_quantized_multiplier((int64_t)(in_buf[i] - 3), 1500000000, 0)
+                  + multiply_by_quantized_multiplier((int64_t)(w_buf[i] - 5), 1200000000, -1) + 7;
+        if (v < -128) v = -128;
+        if (v > 127) v = 127;
+        out_buf[i] = (int8_t)v;
+    }
+#elif defined(BENCH_RESIDUAL_B2)
+    residual_add_requant(in_buf, 3, 1500000000, 0, w_buf, 5, 1200000000, -1, 7, P_CIN * P_HW, out_buf);
+#elif defined(BENCH_FILL_ONLY)
+    /* harness setup only: the baseline to subtract from every row (the barrier keeps fill() from being deleted) */
+    __asm__ volatile("" :: "r"(in_buf), "r"(w_buf), "r"(acc_buf), "r"(qfixed_buf), "r"(shift_buf) : "memory");
 #elif defined(BENCH_REQUANT)
     requantize_per_channel(acc_buf, P_MID, P_HW, qfixed_buf, shift_buf, 0, 1, out_buf);
 #elif defined(BENCH_REQUANT_XQ)

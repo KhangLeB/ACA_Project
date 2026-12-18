@@ -16,7 +16,7 @@ import re
 import sys
 from collections import Counter
 
-DIS_LINE = re.compile(r"^\s*([0-9a-fA-F]+):\s+[0-9a-fA-F]+\s+(\S+)")
+DIS_LINE = re.compile(r"^\s*([0-9a-fA-F]+):\s+[0-9a-fA-F]+\s+(\S+)(?:\s+([0-9a-fA-F]+)\b)?")
 # Capture both the retired PC and the raw instruction encoding (the parenthesized hex) so custom
 # instructions, which objdump cannot disassemble, can be classified directly from their opcode.
 LOG_LINE = re.compile(r"^core\s+\d+:\s+\d+\s+(0x[0-9a-fA-F]+)\s+\((0x[0-9a-fA-F]+)\)")
@@ -52,13 +52,21 @@ def classify(mnemonic):
 
 
 def build_pc_map(dis_path):
+    """Return (pc -> mnemonic, set of PCs holding a jump to themselves).
+
+    After the program writes tohost, crt0 spins on `j .` until Spike's next 5000-instruction interleave boundary
+    notices it, so every raw total is rounded up to a multiple of 5000 by retired spin instructions."""
     pc_to_mnem = {}
+    spin_pcs = set()
     with open(dis_path, "r", errors="replace") as f:
         for line in f:
             m = DIS_LINE.match(line)
             if m:
-                pc_to_mnem[int(m.group(1), 16)] = m.group(2)
-    return pc_to_mnem
+                pc = int(m.group(1), 16)
+                pc_to_mnem[pc] = m.group(2)
+                if m.group(2) in ("j", "c.j") and m.group(3) and int(m.group(3), 16) == pc:
+                    spin_pcs.add(pc)
+    return pc_to_mnem, spin_pcs
 
 
 def main():
@@ -69,7 +77,7 @@ def main():
     ap.add_argument("--csv", default=None)
     args = ap.parse_args()
 
-    pc_to_mnem = build_pc_map(args.dis)
+    pc_to_mnem, spin_pcs = build_pc_map(args.dis)
 
     pc_counts = Counter()
     pc_enc = {}
@@ -99,7 +107,8 @@ def main():
         cat_counts[classify(mnem)] += cnt
 
     print(f"=== {args.name} ===")
-    print(f"total retired instructions: {total}")
+    spin = sum(cnt for pc, cnt in pc_counts.items() if pc in spin_pcs)
+    print(f"total retired instructions: {total}  (net of the trailing spin loop: {total - spin})")
     for cat in ("load", "store", "alu", "multiply", "branch", "custom", "other"):
         c = cat_counts.get(cat, 0)
         pct = 100.0 * c / total if total else 0.0
@@ -113,12 +122,12 @@ def main():
         with open(args.csv, "a", newline="") as f:
             w = csv.writer(f)
             if write_header:
-                w.writerow(["name", "total", "load", "store", "alu", "multiply", "branch", "custom", "other", "unknown"])
+                w.writerow(["name", "total", "load", "store", "alu", "multiply", "branch", "custom", "other", "unknown", "spin", "total_net"])
             w.writerow([args.name, total,
                         cat_counts.get("load", 0), cat_counts.get("store", 0),
                         cat_counts.get("alu", 0), cat_counts.get("multiply", 0),
                         cat_counts.get("branch", 0), cat_counts.get("custom", 0),
-                        cat_counts.get("other", 0), unknown])
+                        cat_counts.get("other", 0), unknown, spin, total - spin])
 
 
 if __name__ == "__main__":

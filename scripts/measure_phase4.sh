@@ -45,7 +45,35 @@ echo
 echo "===== depthwise: B0 baseline vs B1 interior/border split ====="
 run depthwise_b0 BENCH_DEPTHWISE    0
 run depthwise_b1 BENCH_DEPTHWISE_B1 0
-
+# Improved software (B2 scalar, X1o with Xqnn): fused layers, register-resident depthwise, residual add.
+# fill_only is the harness setup (data fill) that every row above and below also contains; subtract it.
+echo
+echo "===== harness baseline and improved kernels (B2 / X1o) ====="
+run fill_only        BENCH_FILL_ONLY      0
+run depthwise_b2     BENCH_DEPTHWISE_B2   0
+run depthwise_xq     BENCH_DEPTHWISE_XQ   1 --extension=xqnn
+run conv1x1_fused_b2 BENCH_CONV1X1_B2     0
+run conv1x1_fused_x1o BENCH_CONV1X1_X1O   1 --extension=xqnn
+# X2 experiment (Xqld8pi post-increment load, measured negative): same kernel built with -DXQ_X2_LD8PI.
+CFLAGS+=(-DXQ_X2_LD8PI)
+run conv1x1_fused_x2  BENCH_CONV1X1_X1O   1 --extension=xqnn
+unset 'CFLAGS[${#CFLAGS[@]}-1]'
+# Incremental evaluation: Xqmac8 only (no Xqrequant): the same fused kernel with scalar requantization (-DXQ_MACONLY).
+CFLAGS+=(-DXQ_MACONLY)
+run conv1x1_fused_x1m BENCH_CONV1X1_X1O   1 --extension=xqnn
+unset 'CFLAGS[${#CFLAGS[@]}-1]'
+# X2 experiment B: weights repacked offline per group of 4 output channels (one weight stream per group).
+# pk_packonly = fill + repack only; kernel cost of a pk_* row = pk_* - pk_packonly (compare with X1o - fill_only).
+run pk_packonly BENCH_PK_PACKONLY 1 --extension=xqnn
+for mode in 1 2 3; do
+  CFLAGS+=(-DXQ_PK_MODE=$mode)
+  run pk_mode$mode BENCH_PK 1 --extension=xqnn
+  unset 'CFLAGS[${#CFLAGS[@]}-1]'
+done
+run biasreq_b2       BENCH_BIASREQ_B2     0
+run biasreq_x1o      BENCH_BIASREQ_X1O    1 --extension=xqnn
+run residual_b0      BENCH_RESIDUAL_B0    0
+run residual_b2      BENCH_RESIDUAL_B2    0
 echo
 echo "Wrote $CSV"
 column -t -s, "$CSV"

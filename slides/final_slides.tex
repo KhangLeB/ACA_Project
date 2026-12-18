@@ -1,0 +1,117 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+\usepackage{booktabs}
+\usetheme{default}
+\usecolortheme{seahorse}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}{\hfill\scriptsize\insertframenumber/\inserttotalframenumber\hspace{2mm}\vspace{2mm}}
+\definecolor{acc}{HTML}{257DE0}
+\setbeamercolor{frametitle}{fg=acc}
+\setbeamerfont{frametitle}{series=\bfseries,size=\Large}
+\newcommand{\insn}[1]{\texttt{#1}}
+\title{Accelerating Quantized NN Inference\\on RV64IMC with \texttt{Xqmac8} / \texttt{Xqrequant}}
+\subtitle{MobileNetV3-Large \texttt{features[3]} (56$\times$56), W8A8, bare-metal CV-Wally}
+\author{Li Jia-Kang}
+\institute{NTHU --- Advanced Computer Architecture}
+\date{}
+\begin{document}
+\begin{frame}[plain]\titlepage\end{frame}
+
+% ---- 1 min
+\begin{frame}{1. Problem: where do the cycles go?}
+\begin{columns}[T]
+\column{.55\textwidth}
+\begin{itemize}\setlength\itemsep{4pt}
+\item One MobileNetV3 block: expand 1$\times$1 $\to$ depthwise 3$\times$3 $\to$ project 1$\times$1 $\to$ residual
+\item \textbf{12.87 M} INT8 MACs, int32 accumulate, then requantize to INT8
+\item Naive scalar B0: \textbf{176.1 M cycles} on CV-Wally RTL
+\item Profile (Spike): only ${\sim}$8\% of instructions are \texttt{mul}; 12 instructions per \texttt{mul}
+\item $\Rightarrow$ the cost is loads, address arithmetic, loop branches and the requantize chain, not the multiplier alone
+\end{itemize}
+\column{.42\textwidth}
+\begin{block}{Two levers}
+\textbf{Software:} depthwise split, loop reorder, fused requantize (B2)\\[3pt]
+\textbf{ISA:} custom instructions (X1), plus both together (X1o)
+\end{block}
+\end{columns}
+\end{frame}
+
+% ---- 1.5 min
+\begin{frame}{2. The ISA extension}
+\begin{description}\setlength\itemsep{5pt}
+\item[\insn{xqmac8 rd,rs1,rs2}] \texttt{rd += $\sum_{i=0}^{7}$ rs1.s8[i]$\cdot$rs2.s8[i]} \\ 8 signed INT8 MACs and the accumulate in one instruction. \texttt{custom-0}, funct3=111.
+\item[\insn{xqrequant rd,rs1,rs2}] fused multiply by fixed-point scale, round, shift, add zero-point, saturate to INT8. Replaces ${\sim}$18 scalar instructions.
+\item[\insn{xqld8pi}] load 8 bytes + post-increment pointer. Evaluated on Spike only (needs a second regfile write port): \textbf{not} built in RTL.
+\end{description}
+\vspace{4pt}
+\begin{alertblock}{Design choice}
+Accumulator lives in the \textbf{GPR} (\texttt{rd}), so no new register file and no new state: only a 3rd read port.
+\end{alertblock}
+\end{frame}
+
+% ---- 1 min
+\begin{frame}{3. Microarchitecture}
+\centering
+\includegraphics[width=.72\textwidth]{../report/figures/pipeline.pdf}\\[2pt]
+\footnotesize Single-cycle Execute unit (8 multipliers + adder tree); \texttt{ForwardCE} and load-use stall term extended for the 3rd operand.
+\end{frame}
+
+% ---- 2 min
+\begin{frame}{4. Result: cycles on RTL (Verilator)}
+\begin{columns}[c]
+\column{.58\textwidth}
+\includegraphics[width=\textwidth]{../report/figures/cycles.pdf}
+\column{.40\textwidth}
+\begin{itemize}\setlength\itemsep{4pt}
+\item X1o = Xqnn + re-optimized software: \textbf{11.07$\times$} vs.\ B0, \textbf{3.72$\times$} vs.\ best scalar (B2)
+\item Hardware alone (X1) is only 2.52$\times$: the depthwise stage needs the software rewrite to benefit
+\item Incrementally: \insn{xqmac8} alone 2.56$\times$ over B2, \insn{xqrequant} adds another 1.45$\times$
+\item Per stage vs.\ B0 $\to$ X1o: expand 4.6$\times$, depthwise 2.7$\times$, project 4.9$\times$
+\item Output bit-exact; RTL test: \textbf{14,575 checks pass}
+\end{itemize}
+\end{columns}
+\end{frame}
+
+% ---- 1.5 min
+\begin{frame}{5. Cost: area and timing (Synopsys DC, SAED32)}
+\centering
+\begin{tabular}{lrrr}
+\toprule
+rv64imc, no caches & Area ($\mu$m$^2$) & Crit.\ path & $F_{\max}$ \\ \midrule
+stock core & 163,563 & 1.931 ns & 518 MHz \\
++ Xqnn & 183,956 & 2.333 ns & 429 MHz \\
+$\Delta$ & \textbf{+12.5\%} & +20.8\% & $-$17.2\% \\ \bottomrule
+\end{tabular}
+
+\vspace{8pt}
+\begin{itemize}\setlength\itemsep{3pt}
+\item Time-adjusted speedup over B2: $3.72\times\,(1.931/2.333) = \textbf{3.07}\times$
+\item Speedup per area: \textbf{3.30} (cycles), \textbf{2.73} (time)
+\item Critical path now has a 5-deep full-adder chain (multiplier tree) $\Rightarrow$ 2-cycle \insn{xqrequant} / pipelined MAC is the fix (not implemented)
+\end{itemize}
+\begin{alertblock}{Caveat}
+Bus-based synthesis frame (caches off), not the on-chip IROM/DTIM of the Verilator runs. First attempt with IROM/DTIM was optimized away by the tool. All runs miss 1 GHz; relative numbers only. The course reference core (with caches) gives +0.27\% area and +20.9\% delay, so the timing cost is stable.
+\end{alertblock}
+\end{frame}
+
+% ---- 1 min
+\begin{frame}{6. Xqld8pi experiment (ISA level only)}
+\begin{itemize}\setlength\itemsep{5pt}
+\item Using \insn{xqld8pi} for pointer walking in the 1$\times$1 kernel: \textbf{+1.6\% worse} (extra pointer copies)
+\item Re-packing weights offline so loads become sequential: \textbf{$-$12.0\%} kernel instructions (mode 3)
+\item Gain is real but needs a 2nd write port $\Rightarrow$ decided \textbf{not} to build it; reported as future work
+\end{itemize}
+\vspace{6pt}
+\textbf{Validation:} Spike + RTL cross-check; pristine CV-Wally equals stock cycles; 4/4 RTL and 9/9 kernel deliberate mutations caught.
+\end{frame}
+
+% ---- 1 min
+\begin{frame}{7. Conclusion}
+\begin{itemize}\setlength\itemsep{6pt}
+\item \textbf{11.07$\times$} fewer cycles than naive; \textbf{3.72$\times$} over optimized scalar, for \textbf{+12.5\%} area
+\item Timing is the real price (\textbf{$-$17\%} $F_{\max}$) $\Rightarrow$ net 3.07$\times$ in wall-clock, 2.73$\times$ per area
+\item Co-design matters: ISA gain only materializes with matching kernel restructuring
+\item \textbf{Next:} 2-cycle \insn{xqrequant} / pipelined MAC; hardware loops; per-module area breakdown
+\end{itemize}
+\vfill\centering{\Large Thank you --- Questions?}
+\end{frame}
+\end{document}

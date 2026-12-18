@@ -51,10 +51,36 @@ static int directed_xqrequant(void) {
     return 0;
 }
 
+#ifndef XQNN_NO_LD8PI
+/* Directed edge cases for Xqld8pi (X2, Phase 6c): load then advance the pointer by 8 bytes. */
+static int8_t ld8pi_buf[32] __attribute__((aligned(8))) = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+};
+static int directed_xqld8pi(void) {
+    const int8_t *p = ld8pi_buf;
+    uint64_t v0; xq_ld8pi(v0, p);
+    if (v0 != xq_ld8(ld8pi_buf))             return 20; /* value of the first 8 bytes */
+    if (p != ld8pi_buf + 8)                  return 21; /* pointer advanced by exactly 8 */
+    uint64_t v1; xq_ld8pi(v1, p);
+    if (v1 != xq_ld8(ld8pi_buf + 8))          return 22; /* second call reads the next 8 bytes */
+    if (p != ld8pi_buf + 16)                 return 23;
+    /* three back-to-back calls (stresses write-back / forwarding of the advanced pointer) */
+    uint64_t skip; xq_ld8pi(skip, p); (void)skip;
+    uint64_t v3; xq_ld8pi(v3, p);
+    if (v3 != xq_ld8(ld8pi_buf + 24))         return 24;
+    if (p != ld8pi_buf + 32)                 return 25;
+    return 0;
+}
+#endif
+
 int main(void) {
     int d;
     if ((d = directed_xqmac8()))   return d;
     if ((d = directed_xqrequant())) return d;
+#ifndef XQNN_NO_LD8PI /* the RTL core implements only Xqmac8/Xqrequant; Xqld8pi (X2) exists in Spike only */
+    if ((d = directed_xqld8pi())) return d;
+#endif
 
     /* Randomized: three real block3-shaped configs across several activation zero-points. */
     const int configs[3][2] = { {24, 72}, {72, 72}, {72, 24} };

@@ -38,3 +38,98 @@ repo structure.
   Design decisions (zero-point folding via the sum(w) identity, gather-once-per-pixel packed
   loads, 32-bit read-modify-write accumulator) were proposed by the AI and reviewed/accepted by
   the team before implementation.
+
+## Phase 6 — CV-Wally RTL for Xqmac8/Xqrequant (2026-12-01)
+
+- Tool: GitHub Copilot (agent mode).
+- Scope: assisted with the RTL changes under `rtl/` (execution unit `xqnn.sv`, third register read
+  port, accumulator forwarding, hazard detection, config switch `XQNN_SUPPORTED`), the Verilator
+  flow (`scripts/rtl_*.sh`, `scripts/elf2memfile.py`, `scripts/rtl_collect_results.py`), the RTL
+  verification program `src/xqnn_rtl_test/main.c`, the cycle benchmark `src/wally_bench/main.c`,
+  `src/common/wally_perf.h`, and the documentation of these results. All pass/fail results, cycle
+  counts, CPI and stall counters were produced by running the Verilator model, not estimated; the
+  verification program was also checked by deliberately breaking the RTL (forwarding, stall, sign
+  extension, rounding), which made it fail as expected. No area or timing number exists yet: those
+  come from Synopsys DC/RTL Architect on the course workstation and have not been run.
+## Phase 6 — software-optimized kernels B2 and X1o (2026-12-01)
+
+- Tool: GitHub Copilot (agent mode).
+- Scope: assisted with the new kernels in `src/kernels/kernels.c` (`depthwise_conv3x3_int_b2`,
+  `bias_requantize_per_channel[_xq]`, `conv1x1_int_requant`, `conv1x1_xqmac_requant`, `depthwise_conv3x3_xq`,
+  `residual_add_requant`), the helpers in
+  `src/kernels/xqmac.h`, the equivalence test `src/kernel_test/main.c` with `scripts/build_and_run_kernel_test.sh`,
+  and the block3/benchmark variants. The AI proposed the techniques (zero-point row trick, sliding window,
+  fusion, 4-channel blocking, early loads) after the team questioned the low 1.21x B1 result. Correctness
+  is established by running: the equivalence test under Spike and the complete block3 golden comparison on the
+  RTL; all cycle counts come from the Verilator model. The test was checked by deliberately breaking each kernel
+  (it failed every time).
+
+## Phase 6c — X2 extension `Xqld8pi`, designed/implemented/measured, result negative (2026-12-15)
+
+- Tool: GitHub Copilot (agent mode).
+- Scope: AI proposed and implemented the post-increment load instruction (`Xqld8pi`) end to end — Spike
+  extension (`src/spike_ext/xqnn.cc`), software model and macro-based call site (`src/kernels/xqmac.h`), a
+  directed test (`src/xqmac_test/main.c`), and an integration into `conv1x1_xq_core`. The AI also drafted
+  `REPORT.md` (the required 6-8 page final report) covering the full Phase 3-6 progression. When the first
+  integration attempt regressed the Spike instruction count, the AI diagnosed a compile-time hang (fixed:
+  `mmu.h` include + default `xlate_flags_t`), then a false lead (pointer-to-pointer indirection, fixed by
+  switching to a macro, which made no measurable difference), and finally identified register pressure as the
+  likely true cause by reading the before/after instruction-mix breakdown (load down, ALU and store up). The
+  measured regression (155,310 -> 156,980 instructions, 8x8 proxy) was reported as-is rather than hidden or
+  rationalized away; the change was reverted in the shipped kernel and kept as a documented negative result.
+  Human oversight: the user chose the X2 candidate from a list of options (post-increment load vs. a 9-tap
+  depthwise instruction vs. a hardware loop vs. skipping X2) via an explicit multiple-choice question before
+  any implementation work started; git commit was explicitly deferred by the user and not performed.
+
+## Phase 6b — workstation synthesis troubleshooting and results write-up (2026-12-17)
+
+- Tool: GitHub Copilot (agent mode), remote work performed interactively by the user over SSH (bigbird ->
+  ws24); the AI could not access the workstation directly and worked from terminal transcripts pasted by the
+  user.
+- Scope: AI diagnosed three successive `make synth` failures on ws24 purely from log/terminal output —
+  (1) `Current design is not defined (UID-4)` traced to a missing derived config (fixed: append
+  `derivlist.txt` entry + rerun `bin/derivgen.pl`); (2) a `derivgen` warning that `XQNN_SUPPORTED` could not
+  be found in the stock configs (fixed: a one-line `sed` insertion into all 7 `config/*/config.vh`, verified
+  via `grep -l` before rerunning `derivgen`); (3) `No rule to make target 'synth'` (fixed: the target lives
+  in `$WALLY/synthDC/Makefile`, not the top-level `cvw` Makefile). AI also corrected several tcsh-vs-bash
+  shell syntax mistakes in commands it suggested (`2>/dev/null` is invalid in tcsh; `2>&` is "ambiguous
+  output redirect" — both needed `>&`). All synthesis runs, log inspection and report extraction (`grep` on
+  `area.rep`/`timing.rep`) were executed by the user on ws24; the AI only interpreted the pasted output.
+- Scope (docs): after the user reported both DC runs complete, the AI computed the area/critical-path/Fmax
+  deltas and wrote them into `REPORT.md` (Section 6.3, status note, Section 4/8 updates), `README.md`
+  (Status checklist, results summary, "Workstation synthesis" section), `STATUS.md` (table row 6b, new
+  results section, reworked "Việc còn lại"), and `EXPERIMENTS.md` (dated entry). All numbers (areas, critical
+  paths, percentage deltas) are taken directly from the `grep` output the user pasted; the AI did not invent
+  or estimate any of them. The "effective speedup ~3.08x" figure is a derived calculation (3.72x cycle
+  speedup x Fmax ratio 0.827), shown as an estimate, not a separately measured quantity.
+## Re-run / audit of all results (2026-12-17, evening)
+- Tool: Claude Code (agent mode), at the user's request not to trust the existing reports.
+- Scope: AI re-ran every script (Spike + CV-Wally Verilator flow) in WSL, diffed the regenerated CSVs against the
+  stored ones, found and fixed the `rtl_run_all.sh` failure (Xqld8pi test run on a core without it) and the stale-log
+  hazard, made the X2 experiment reproducible (`-DXQ_X2_LD8PI`), recomputed the Phase 3 bottleneck percentages
+  (which exposed overstated claims), computed the missing ISA-level metrics (MAC/instr, ld/st per MAC, code size),
+  and corrected REPORT.md, README.md, DESIGN.md, STATUS.md, EXPERIMENTS.md and the presenter script accordingly.
+  Design Compiler runs on the course workstation (run by the user), so the synthesis numbers were left
+  unchanged, as the user measured them.
+
+## X2 experiment B — repacked weights + Xqld8pi (2026-12-17, late)
+- Tool: Claude Code (agent mode). Scope: wrote `conv1x1_pack_w4`, `conv1x1_xqmac_requant_pk` (`XQ_PK_MODE` 1/2/3), the bench rows in
+  `scripts/measure_phase4.sh`, the equivalence test `test_conv_pk`, and the REPORT/DESIGN/EXPERIMENTS write-up. All
+  instruction counts come from running Spike; the AI did not estimate them. RTL support for Xqld8pi was not implemented.
+
+## Incremental evaluation and audit fixes (2026-12-18, evening)
+- Tool: Claude Code (agent mode). Scope: audited the repository against the assignment text and EDA guideline; added the `XQ_MACONLY`/X1m
+  variant (kernel, block3 test, scripts), re-ran `rtl_run_all.sh` and `measure_phase4.sh` in WSL, and wrote the incremental table, the
+  per-element requantize table and the presenter script (`slides/presenter_script_final.md`). All numbers are from the regenerated CSVs; the
+  derived ratios and shares are arithmetic on them.
+
+## Synthesis of the evaluated core and report/slide update (2026-12-18)
+- Tool: Claude Code (agent mode). Scope: diagnosed the "zero cell area" failure of the `syn_rv64imc` runs from the logs and a `diff` of
+  the derived `config.vh` files the user pasted (IROM/DTIM-only memory frame), wrote the replacement `syn_sram_imc[_xqnn]` configs
+  in `scripts/rtl_sync_cvw.sh`, gave step-by-step workstation/SSH instructions (the user ran every `make synth` and file transfer),
+  re-ran the kernel mutation check (`scripts/kernel_mutation_check.py`, 12/12 caught), and updated `report/main.tex`, `slides/final_slides.tex`,
+  `REPORT.md`, `README.md`, `DESIGN.md`, `STATUS.md`, `EXPERIMENTS.md`.
+- All synthesis numbers come from the raw reports the user copied (`results/synth/`); derived values (+12.47% area, 3.075x time-adjusted
+  speedup, 3.30/2.73 per area) are arithmetic on those numbers. An earlier estimate by the AI (~5-7% area overhead) was wrong; the measured value is 12.5%.
+  The statement that the Xqnn critical path is "consistent with" the multiplier/adder tree rests on the cell types in `timing.rep`
+  (retimed register names do not identify the instruction).

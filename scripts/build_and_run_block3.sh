@@ -12,7 +12,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_DIR="$ROOT_DIR/src"
 OUT="$SRC_DIR/block3_test/block3.elf"
 
-"$GCC" -march=rv64imc -mabi=lp64 -mcmodel=medany -Wall -O2 -fno-section-anchors -nostdlib -nostartfiles \
+"$GCC" -march=rv64imc -mabi=lp64 -mcmodel=medany -Wall -O2 -fno-section-anchors \
+    -fno-builtin -fno-tree-loop-distribute-patterns -nostdlib -nostartfiles \
     -I "$SRC_DIR" \
     -T "$SRC_DIR/common/link.ld" \
     "$SRC_DIR/common/crt0.S" \

@@ -1,4 +1,4 @@
-// Spike custom extension "xqnn": the two quantized-NN instructions designed in Phase 4.
+// Spike custom extension "xqnn": the custom instructions designed in Phase 4/6.
 // Built as a ROCC-style extension on the custom-0 opcode (0x0b); load with `spike --extension=xqnn`.
 // Semantics are identical to the C reference models in Project/src/kernels/xqmac.h (so Spike,
 // the C golden reference, and the future CV-Wally RTL all agree by construction).
@@ -6,11 +6,17 @@
 // Encoding (standard R-type on opcode 0x0b, funct3 = 0b111 so ROCC reads rs1,rs2 and writes rd):
 //   funct7 = 0  ->  xqmac8    rd, rs1, rs2    : rd = (int32)rd + sum_{i=0..7} int8(rs1_i)*int8(rs2_i)
 //   funct7 = 1  ->  xqrequant rd, rs1, rs2    : rd = requantize(acc=rs1, params=rs2)
+//   funct7 = 2  ->  xqld8pi   rd, rs1         : rd = mem64[rs1]; rs1 = rs1 + 8 (post-increment load,
+//                   rs2 is unused/ignored). X2 extension (Phase 6c): removes the separate `addi`
+//                   that advances a weight/window pointer after every packed load in the Xqmac8
+//                   gather loops (conv1x1 / depthwise), which are the dominant remaining cost
+//                   after Xqmac8/Xqrequant (see EXPERIMENTS.md).
 // where for xqrequant rs2 packs: [31:0]=q_fixed, [39:32]=shift(int8), [47:40]=zero_point(int8),
 // [48]=relu flag; result is the saturated INT8 output sign-extended into rd.
 
 #include "rocc.h"
 #include "trap.h"
+#include "mmu.h"
 #include <cstring>
 
 static inline int64_t xqnn_dot8(reg_t a, reg_t b)
@@ -62,6 +68,15 @@ class xqnn_t : public rocc_t
         if (v > hi) v = hi;
         return (reg_t)(int64_t)(int8_t)v; // sign-extend saturated INT8 result
       }
+      case 2: { // xqld8pi: rd = mem64[rs1]; rs1 += 8 (post-increment packed load)
+        reg_t addr = xs1;
+        // Default xlate_flags_t{} already permits misaligned access (require_alignment=false),
+        // matching a plain `ld` under Zicclsm; weight/window rows here are not always 8-aligned.
+        reg_t val  = p->get_mmu()->load<uint64_t>(addr);
+        if (insn.rs1 != 0) // writes to x0 are always a no-op, like every other RISC-V instruction
+          p->get_state()->XPR.write(insn.rs1, addr + 8);
+        return (reg_t)val;
+      }
       default:
         illegal_instruction(*p);
     }
@@ -70,3 +85,4 @@ class xqnn_t : public rocc_t
 };
 
 REGISTER_EXTENSION(xqnn, []() { static xqnn_t ext; return &ext; })
+

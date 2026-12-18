@@ -1,0 +1,697 @@
+﻿% Final report: Quantized NN acceleration on RV64IMC (CV-Wally) with Xqmac8 / Xqrequant.
+% Build:  pdflatex main && pdflatex main      (or: latexmk -pdf main)
+% Figures are standalone TikZ files in figures/ (each also compiles on its own).
+\documentclass[conference]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{adjustbox}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,calc}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage{standalone}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+\newcommand{\insn}[1]{\texttt{#1}}
+\newcommand{\X}{$\times$}
+\DeclareUrlCommand\file{\urlstyle{tt}}
+
+\begin{document}
+
+\title{Accelerating Quantized MobileNetV3 Inference on a\\
+Bare-Metal RV64IMC CV-Wally Core with Packed-INT8\\
+MAC and Requantization Instructions}
+
+\author{\IEEEauthorblockN{Li Jia-Kang}
+\IEEEauthorblockA{Advanced Computer Architecture, National Tsing Hua University\\
+Term Project, Final Report}}
+
+\maketitle
+
+\begin{abstract}
+We add two custom instructions to a bare-metal RV64IMC processor (CV-Wally) to speed up
+W8A8-quantized neural-network inference. The first, \insn{xqmac8}, is an 8-lane packed INT8
+multiply-accumulate. The second, \insn{xqrequant}, is a fused fixed-point requantization.
+The workload is the complete inverted-residual block \texttt{features[3]} of MobileNetV3-Large
+(real ImageNet weights, $56\times56$ input). It is checked byte-exact against a Python
+integer reference in Spike and in RTL simulation. Profiling identifies three bottlenecks:
+high instruction overhead per multiply, branch-heavy depthwise loops, and byte-wise loads with
+no reuse. On Spike, \insn{xqmac8} cuts the dynamic instructions of the $1{\times}1$
+convolution (GEMM) kernel by 5.05\X. On the CV-Wally RTL (Verilator), the full block runs in
+15.90\,M cycles instead of 176.08\,M (11.07\X). Against an equally optimized scalar baseline,
+the instructions alone give 3.72\X\ fewer cycles. Synopsys Design Compiler (SAED32) reports
++12.5\% area and a 20.8\% longer critical path on a cache-less rv64imc core, so the wall-clock gain
+is 3.07\X\ and the gain per unit area is 2.73\X. After
+the optimization, the $1{\times}1$ layers' address generation and the under-used depthwise
+lanes are the next bottlenecks. A post-increment load (\insn{Xqld8pi}) removes a further 8.2\%
+of instructions at the ISA level.
+\end{abstract}
+
+% =====================================================================
+\section{Introduction}
+Edge-AI inference on small in-order cores is limited less by the multiplier than by the
+instructions around each multiply: sign extension, zero-point correction, address arithmetic,
+loop control and requantization. This project follows the
+\emph{measurement $\rightarrow$ proposal $\rightarrow$ implementation $\rightarrow$ evaluation}
+flow required by the course and answers five questions:
+(1)~what the bottleneck of the workload is (Section~\ref{sec:bottleneck});
+(2)~which architectural feature addresses it (Sections~\ref{sec:isa}--\ref{sec:rtl});
+(3)~how much performance the feature provides (Section~\ref{sec:eval});
+(4)~what hardware it costs (Section~\ref{sec:synth}); and
+(5)~what the next bottleneck is (Sections~\ref{sec:x2}--\ref{sec:next}).
+
+\textbf{Contributions.}
+(i)~A bare-metal W8A8 implementation of a complete MobileNetV3 block, verified byte-exact.
+(ii)~Two custom instructions, specified as C models, implemented in Spike and in CV-Wally RTL,
+and verified bit-exact at every level.
+(iii)~A fair evaluation that separates the software gain (B0$\rightarrow$B2) from the ISA gain
+(B2$\rightarrow$X1o).
+(iv)~Area and critical-path results from synthesis.
+(v)~An extension experiment (\insn{Xqld8pi}) that is negative in its first form and positive
+after the weights are repacked.
+
+% =====================================================================
+\section{Workload and Quantization}
+\label{sec:workload}
+\textbf{Model.} MobileNetV3-Large (torchvision, ImageNet1K\_V2 weights, 5.48\,M parameters,
+$\approx$0.22\,GMAC) is a recommended candidate of the project. We port block
+\texttt{features[3]}, an inverted-residual block without squeeze-excite, at its real
+$56\times56$ size. It covers both major CNN operator types (pointwise conv $\equiv$ GEMM and
+depthwise conv) plus a residual add (Table~\ref{tab:block}). BatchNorm is folded into the
+conv weights and biases offline.
+
+\begin{table}[t]
+\centering
+\caption{Block \texttt{features[3]} ($56\times56$), W8A8.}
+\label{tab:block}
+\begin{tabular}{@{}llr@{}}
+\toprule
+Layer & Shape & MACs \\
+\midrule
+expand $1{\times}1$ + ReLU & $24 \rightarrow 72$ ch & 5{,}419{,}008 \\
+depthwise $3{\times}3$ + ReLU & 72 ch, pad 1 & 2{,}032{,}128 \\
+project $1{\times}1$ & $72 \rightarrow 24$ ch & 5{,}419{,}008 \\
+residual add & 24 ch, requant once & -- \\
+\midrule
+total & & 12{,}870{,}144 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Quantization (W8A8, TFLite style).} Weights are INT8, symmetric and per output channel
+(zero-point 0). Activations are INT8, asymmetric and per tensor. Requantization accumulates in
+int32, multiplies by a fixed-point $q_{\mathrm{fixed}}\in[2^{30},2^{31})$, rounds, shifts,
+adds the output zero-point and saturates to $[-128,127]$ (or $[z,127]$ when fused with ReLU).
+Activation ranges are calibrated on 16 synthetic ImageNet-shaped images. This gives
+$\approx$4.9\% maximum relative error against the float block; this is a known limitation, and
+it does not affect the bit-exact verification. The scripts \file{export_block3.py} and
+\file{export_to_c.py} produce static C arrays (156,800\,B of \texttt{.rodata}) and the golden
+integer outputs. All code is compiled with \texttt{-march=rv64imc -mabi=lp64}, so no
+floating-point instruction can be emitted.
+
+% =====================================================================
+\section{Methodology}
+\label{sec:method}
+\textbf{Configurations.} Table~\ref{tab:configs} lists the variants. B2 and X1o use the
+\emph{same} software techniques (register-resident windows, unrolling, layer fusion, activation
+gathering). X1o versus B2 therefore isolates the contribution of the instructions. B1 and X1
+are the midterm kernels; we keep them so that the midterm numbers stay reproducible.
+
+\begin{table}[t]
+\centering
+\caption{Evaluated configurations.}
+\label{tab:configs}
+\begin{tabular}{@{}lp{6.3cm}@{}}
+\toprule
+B0  & Naive scalar RV64IMC kernels (reference structure). \\
+B1  & B0 + depthwise interior/border split (no per-tap branch). \\
+B2  & Optimized scalar: fused $1{\times}1$ layer, unrolled depthwise, fused bias+requant. \\
+X1  & Xqmac8 + Xqrequant on the midterm kernels (B1 depthwise). \\
+X1o & Xqmac8 + Xqrequant with the B2 software techniques. \\
+X1m & X1o without \insn{xqrequant}: Xqmac8 only, scalar requantize (incremental step). \\
+X2  & X1o + post-increment load \insn{Xqld8pi} (ISA level only). \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Tools.} ISA-level analysis uses Spike with \texttt{--log-commits}. The commit trace
+is matched against the \texttt{objdump} disassembly and classified into load, store, ALU,
+multiply, branch and custom instructions (\file{parse_spike_log.py}). Two corrections make the
+counts exact. First, Spike reports totals in steps of 5,000, so the final \texttt{j~.} spin
+loop is subtracted (\emph{net}). Second, the 49,358 instructions of the harness data fill are
+subtracted (\emph{kernel-only}). The kernel-only counts agree with the RTL \texttt{minstret}.
+Cycle counts come from the CV-Wally RTL (base commit \texttt{c78e9d2}) in Verilator. We use
+the generated configurations \texttt{rv64imc} (stock) and \texttt{rv64imc\_xq}
+(\texttt{XQNN\_SUPPORTED=1}). Both are 5-stage in-order RV64IMC cores with Zicntr/Zihpm
+counters, an 8\,MB single-cycle IROM/DTIM, no caches and no branch predictor. Cycles,
+\texttt{minstret}, branch counts and load/store stall events are read from the hardware
+performance counters. Area and timing come from Synopsys Design Compiler with SAED32 RVT
+(Section~\ref{sec:synth}).
+
+% =====================================================================
+\section{Bottleneck Analysis (Spike, B0)}
+\label{sec:bottleneck}
+Table~\ref{tab:mix} profiles the naive scalar kernels at an $8\times8$ proxy size, plus the
+full block.
+
+\begin{table}[t]
+\centering
+\caption{B0 instruction mix on Spike ($8\times8$ proxy; net of spin loop).}
+\label{tab:mix}
+\setlength{\tabcolsep}{4pt}
+\adjustbox{max width=\columnwidth}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Kernel & Instr. & \insn{mul} & instr/\insn{mul} & branch & load \\
+\midrule
+gemm32        & 250{,}142   & 13.1\% & 7.6  & 16.3\%          & 26.2\% \\
+conv $1{\times}1$ & 966{,}809 & 11.4\% & 8.7 & 13.3\%         & 22.9\% \\
+depthwise $3{\times}3$ & 838{,}092 & 4.9\% & 20.2 & \textbf{28.0\%} & 12.0\% \\
+requantize    & 84{,}096    & 5.5\%  & 18.2 & 23.2\%          & 16.4\% \\
+whole block   & 1{,}932{,}608 & 8.3\% & 12.0 & 20.1\%         & 18.1\% \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{enumerate}
+\item \textbf{Instruction overhead per multiply.} In the GEMM-type kernels only 11--13\% of the
+retired instructions are \insn{mul}, and 7.6--8.7 instructions retire per useful multiply
+(sign extension, zero-point subtraction, addressing). Requantize costs $\approx$18
+instructions per output element for what is conceptually one operation.
+\item \textbf{Branch overhead in depthwise.} Depthwise has the highest branch share (28.0\%)
+because the naive kernel checks the image border for every tap, even for interior pixels.
+\item \textbf{Byte-wise loads with no reuse.} 12--26\% of the instructions are single-byte
+loads. Activations are reloaded for every output channel.
+\end{enumerate}
+Bottleneck~1 motivates a packed MAC with an in-register accumulator, plus a fused
+requantization. Bottleneck~3 motivates 64-bit packed operands fed by an activation gather.
+Bottleneck~2 is a software problem and is fixed in B1/B2.
+
+% =====================================================================
+\section{ISA Extension Design}
+\label{sec:isa}
+Both instructions use the custom-0 opcode (\texttt{0001011}) in R-type format with
+\texttt{funct3=111}. \texttt{funct7} selects the operation (Table~\ref{tab:enc}). They are
+emitted from C with \texttt{.insn r 0x0b, 7, f7, rd, rs1, rs2}.
+
+\begin{table}[t]
+\centering
+\caption{Encoding (R-type, custom-0).}
+\label{tab:enc}
+\setlength{\tabcolsep}{3pt}
+\adjustbox{max width=\columnwidth}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+ & 31:25 & 24:20 & 19:15 & 14:12 & 11:7 & 6:0 \\
+ & funct7 & rs2 & rs1 & funct3 & rd & opcode \\
+\midrule
+\insn{xqmac8}    & 0000000 & rs2 & rs1 & 111 & rd & 0001011 \\
+\insn{xqrequant} & 0000001 & rs2 & rs1 & 111 & rd & 0001011 \\
+\insn{xqld8pi} (X2) & 0000010 & x0 & rs1 & 111 & rd & 0001011 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{\insn{xqmac8 rd, rs1, rs2}.} Each source register holds eight signed INT8 lanes
+(lane $i$ in bits $8i{+}7{:}8i$). The instruction computes
+\begin{equation}
+\mathit{rd} \leftarrow \operatorname{sext}_{64}\!\Big(\mathit{rd}[31{:}0]+\sum_{i=0}^{7}
+\mathit{rs1}_i\cdot\mathit{rs2}_i\Big) \bmod 2^{32}.
+\end{equation}
+\emph{Design choices.}
+(a)~\emph{The accumulator is a GPR (read-modify-write) rather than a dedicated register.} This
+needs no new architectural state and no context-switch support, and it allows several
+independent accumulators in registers (four output channels per pass in X1o). The cost is a
+third register-file read port (Section~\ref{sec:rtl}).
+(b)~\emph{32 bits are enough.} One instruction adds at most $8\cdot128\cdot128=2^{17}$, and a
+full $K{=}512$ reduction stays below $2^{24}$.
+(c)~\emph{Zero-point folding.} The instruction does not subtract the activation zero-point.
+Because weights are symmetric, $\sum(a-z)w=\sum aw - z\sum w$, and $z\sum w$ is precomputed once
+per output channel. The operands therefore stay true INT8 and are never widened to 9 bits.
+(d)~\emph{Data layout.} Weights are contiguous along the reduction dimension. The kernel
+gathers each pixel's $c_{\mathrm{in}}$ activations into a contiguous buffer once and reuses it
+for all output channels, so both operands come from aligned 64-bit loads.
+
+\textbf{\insn{xqrequant rd, rs1, rs2}.} $\mathit{rs1}[31{:}0]$ is the int32 accumulator.
+$\mathit{rs2}$ packs $q_{\mathrm{fixed}}$ (bits 31:0), the signed shift (39:32), the zero-point
+$z$ (47:40) and a ReLU flag (48). With $n = 31-\mathit{shift}$:
+\begin{equation}
+\mathit{rd} \leftarrow \operatorname{sext}_{64}\Big(\operatorname{clamp}_{[\ell,127]}
+\big(((\mathit{acc}\cdot q_{\mathrm{fixed}} + 2^{n-1}) \gg n) + z\big)\Big),
+\end{equation}
+where $\ell=z$ if ReLU is set and $\ell=-128$ otherwise. The supported range is $n\in[1,62]$;
+all block channels use $n\in[35,42]$. Packing the parameters into one register keeps the
+R-type format and needs only one constant load per output channel.
+
+\textbf{Levels of implementation.} Each instruction exists as a C model (\file{xqmac.h}), as
+a Spike extension (\file{xqnn.cc}) and as RTL (\file{xqnn.sv}). Each level is checked bit-exact
+against the previous one.
+
+% =====================================================================
+\section{CV-Wally RTL Implementation}
+\label{sec:rtl}
+
+\begin{figure*}[t]
+\centering
+\includestandalone[width=\textwidth]{figures/pipeline}
+\caption{The CV-Wally \texttt{rv64imc\_xq} pipeline with the Xqnn extension (simplified). Blocks
+and wires in orange are added; the rest is stock CV-Wally. Both instructions run in one cycle
+in Execute, in parallel with the ALU. \insn{xqmac8} reads its accumulator through a third
+register-file read port (\texttt{a4 = rd}), which has its own forwarding multiplexer
+(\texttt{ForwardCE}) and load-use hazard check. The core has single-cycle IROM/DTIM, no caches
+and no branch predictor.}
+\label{fig:pipeline}
+\end{figure*}
+
+Fig.~\ref{fig:pipeline} shows the modified 5-stage pipeline. The extension is gated by the
+configuration flag \texttt{XQNN\_SUPPORTED}. With the flag at 0 the core is cycle-identical to
+stock CV-Wally. The changes touch \file{xqnn.sv} (new, 59 lines), \file{controller.sv},
+\file{datapath.sv}, \file{ieu.sv}, \file{regfile.sv}, \file{cvw.sv} and the parameter
+definitions. The script \file{rtl_sync_cvw.sh} applies them to a clean CV-Wally checkout.
+
+\textbf{Decode.} \texttt{XqD} is asserted for opcode \texttt{0001011}, \texttt{funct3=111}
+and $\texttt{funct7}[6{:}1]=0$. The instruction is decoded as an R-type that writes
+\texttt{rd}. A pipelined bit \texttt{XqE} later replaces the ALU result with the Xqnn result.
+Any other custom-0 encoding stays illegal.
+
+\textbf{Third read port.} The register file has two read ports. A combinational third port
+(\texttt{a4 = InstrD[11:7]}) reads the old \texttt{rd} into \texttt{R3D}, which is registered
+into \texttt{R3E}. This port is the main structural cost of keeping the accumulator in a GPR.
+
+\textbf{Forwarding and hazards.} The accumulator has its own 3:1 multiplexer
+(\texttt{ForwardCE}: register file / W / M). It is driven like \texttt{ForwardAE/BE} but
+compares \texttt{RdE} with \texttt{RdM}/\texttt{RdW}. A chain of dependent \insn{xqmac8}
+instructions therefore issues back to back, with the result forwarded from M. The load-use
+check \texttt{MatchDE} also compares \texttt{RdD} of a decoded \insn{xqmac8} with
+\texttt{RdE}. A load, \insn{mul} or CSR read that produces the accumulator therefore stalls
+one cycle, exactly as it would for \texttt{rs1}/\texttt{rs2}.
+
+\textbf{Execute.} \file{xqnn.sv} is purely combinational. \insn{xqmac8} uses eight signed
+$8{\times}8$ multipliers, an adder tree and a 32-bit add with the accumulator.
+\insn{xqrequant} uses a $32{\times}32$ signed multiplier, a rounding constant $2^{n-1}$, a
+64-bit arithmetic shift, a zero-point add and a saturating clamp. \texttt{funct7[0]} selects
+between the two results, and an \texttt{XqE}-controlled mux merges the selected result into
+the existing ALU result path. No new write port, pipeline stage or stall source is added.
+
+\textbf{Verification.} Three independent checks:
+(1)~\emph{Unit test on RTL} (\file{xqnn_rtl_test}). The test runs 14,575 checks, each
+comparing the real instruction with a scalar reference in the same program. They cover
+directed edge cases, 4,000 random cases per instruction (with garbage in the ignored bits),
+accumulator chains at distance 1/2/3, load/\insn{mul}/ALU$\rightarrow$accumulator
+dependences, $\mathit{rd}{=}\mathit{rs1}$, $\mathit{rd}{=}\mathit{rs2}$, $\mathit{rd}{=}x0$, and
+a flushed wrong-path instruction. Four deliberate RTL mutations (forwarding, stall, sign
+extension, rounding) each make the test fail.
+(2)~\emph{Kernel equivalence} on Spike and RTL: optimized kernels against scalar references on
+random data. All 12 deliberate single-line kernel corruptions (11 distinct sites) were caught by the test, and the unmodified kernels pass (\texttt{scripts/kernel\_mutation\_check.py}, re-run 2026-12-18).
+(3)~\emph{End to end}: the complete $56{\times}56$ block reproduces the Python golden output
+byte for byte for all five variants (B0, B1, B2, X1, X1o).
+
+% =====================================================================
+\section{Software Optimization}
+\label{sec:sw}
+B1 removes only the depthwise border branches, which gives 1.21\X\ in instructions. To measure
+the ISA fairly, both B2 and X1o receive the same restructuring:
+\begin{itemize}
+\item \emph{Fused $1{\times}1$ layer} (\file{conv1x1_int_requant} /
+\file{conv1x1_xqmac_requant}): conv, bias and requantize run in one pass with no int32
+buffer. Each pass computes 4 output channels $\times$ 2 pixels. X1o keeps 64-bit accumulators
+across \insn{xqmac8} instructions (no \texttt{sext.w}) and issues its loads early, so the
+dependent chain has no load-use stalls.
+\item \emph{Depthwise} (\file{depthwise_conv3x3_int_b2} / \file{_xq}): the zero-point is used
+as the padding value, so out-of-bounds taps need no branch, and three pixels are unrolled. The
+Xqnn version computes one kernel row per \insn{xqmac8} (3 taps in lanes 0--2, lanes 3--7 zero),
+built by byte shifts of 8-byte aligned rows ($w\bmod 8=0$; otherwise it falls back to B2).
+\item \emph{Fused bias+requantize and residual add}: loop-invariant constants are hoisted.
+The residual add drops from 62 to 26 cycles per element.
+\end{itemize}
+
+% =====================================================================
+\section{Evaluation}
+\label{sec:eval}
+
+\subsection{ISA level (Spike)}
+
+\begin{table}[t]
+\centering
+\caption{Spike dynamic instructions ($8\times8$ proxy; spin loop removed).}
+\label{tab:spike}
+\setlength{\tabcolsep}{3.5pt}
+\adjustbox{max width=\columnwidth}{%
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Kernel & Before & After & Red. \\
+\midrule
+conv $1{\times}1$, incl.\ fill (B0$\to$X1)      & 966{,}809 & 231{,}072 & 4.18\X \\
+conv $1{\times}1$, kernel-only (B0$\to$X1)      & 917{,}451 & 181{,}714 & \textbf{5.05\X} \\
+requantize (B0$\to$X1)                         & 84{,}096  & 51{,}825  & 1.62\X \\
+fused $1{\times}1$, k.-only (B2$\to$X1m, Xqmac8 only) & 445{,}787 & 158{,}024 & 2.82\X \\
+fused $1{\times}1$, k.-only (X1m$\to$X1o, + Xqrequant) & 158{,}024 & 105{,}952 & 1.49\X \\
+depthwise, kernel-only (B1$\to$B2)             & 643{,}012 & 174{,}045 & 3.69\X \\
+depthwise, kernel-only (B2$\to$Xqmac8)         & 174{,}045 & 66{,}928  & 2.60\X \\
+fused $1{\times}1$ layer, k.-only (B2$\to$X1o) & 445{,}787 & 105{,}952 & 4.21\X \\
+residual add, kernel-only (B0$\to$B2)          & 56{,}473  & 30{,}400  & 1.86\X \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Table~\ref{tab:spike} shows that the required $\ge2\times$ instruction reduction for a GEMM
+kernel is met: 5.05\X\ kernel-only, or 4.18\X\ including the harness fill reported at the
+midterm. Table~\ref{tab:isa} gives the required ISA metrics. The custom instructions make up
+7.6--20.7\% of a kernel's instructions. In the $1{\times}1$ kernels, MACs per instruction rise 4.2--5.0\X\ and
+loads/stores per MAC fall 2.5--5.4\X; in depthwise (B2$\to$Xqmac8) they rise 2.6\X\ and fall 4.1\X.
+
+\begin{table}[t]
+\centering
+\caption{ISA metrics (kernel-only; 110,592 MACs per $1{\times}1$ kernel, 41,472 for depthwise).}
+\label{tab:isa}
+\setlength{\tabcolsep}{3pt}
+\adjustbox{max width=\columnwidth}{%
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Kernel & MAC/instr & ld+st/MAC & custom (share) \\
+\midrule
+conv $1{\times}1$ B0$\to$X1 & 0.121$\to$0.609 & 2.04$\to$0.376 & 13{,}824 (7.6\%) \\
+fused $1{\times}1$ B2$\to$X1o & 0.248$\to$1.044 & 1.00$\to$0.406 & 18{,}432 (17.4\%) \\
+depthwise B1$\to$B2$\to$Xq & 0.064$\to$0.238$\to$0.620 & 2.38$\to$1.19$\to$0.291 & 13{,}824 (20.7\%) \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{Code size} (\texttt{.text} of the whole block ELF): 19,382\,B (B0/B1), 19,076\,B (B2),
+15,154\,B (X1) and 14,848\,B (X1o). The packed instructions shrink the code. The largest
+change is the fused $1{\times}1$ layer: 6,112\,B (B2, unrolled) versus 2,188\,B (X1o). The one
+exception is the unfused \file{conv1x1_xqmac} (176$\to$440\,B), which pays for its gather
+logic.
+
+\subsection{Microarchitecture level (CV-Wally RTL)}
+
+\begin{table}[t]
+\centering
+\caption{RTL kernels, $8\times8$ proxy (cycles from \texttt{mcycle}).}
+\label{tab:rtlk}
+\setlength{\tabcolsep}{3pt}
+\adjustbox{max width=\columnwidth}{%
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Kernel & Base cyc. & Xqnn cyc. & CPI b/x & Speedup \\
+\midrule
+conv $1{\times}1$ (B0/X1)        & 1{,}139{,}164 & 243{,}804 & 1.24/1.34 & \textbf{4.67\X} \\
+requantize (B0/X1)              & 125{,}205 & 60{,}677  & 1.42/1.18 & 2.06\X \\
+bias+requant (B2/X1o)           & 84{,}238  & 31{,}624  & 1.38/1.18 & 2.66\X \\
+fused $1{\times}1$ (B2/X1o)     & 519{,}209 & 123{,}016 & 1.17/1.16 & 4.22\X \\
+depthwise (B2/Xq)               & 183{,}805 & 73{,}376  & 1.05/1.09 & 2.50\X \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{Per output element} (4,608 outputs per $8{\times}8$ kernel, RTL counters).
+Requantize drops from 19.2 instructions and 27.2 cycles per element (B0) to 11.2 and 13.2 with
+\insn{xqrequant}. The fused bias+requantize drops from 13.3 instructions and 18.3 cycles (B2)
+to 5.8 and 6.9. The fused $1{\times}1$ layer drops from 96.8 instructions and 112.7 cycles
+(B2) to 23.0 and 26.7 (X1o). Table~\ref{tab:rtlk} shows that the $\ge2\times$ kernel cycle
+target is met for both GEMM kernels and for depthwise.
+
+\begin{table}[t]
+\centering
+\caption{Complete block, $56\times56$, CV-Wally RTL. All variants are byte-exact against the
+golden output.}
+\label{tab:block3}
+\setlength{\tabcolsep}{3.5pt}
+\adjustbox{max width=\columnwidth}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Var. & Cycles & Instr. & CPI & MAC/cyc & vs B0 \\
+\midrule
+B0  & 176{,}082{,}316 & 142{,}846{,}308 & 1.233 & 0.073 & 1.00\X \\
+B1  & 166{,}860{,}704 & 130{,}912{,}170 & 1.275 & 0.077 & 1.06\X \\
+B2  & 59{,}093{,}939  & 50{,}870{,}617  & 1.162 & 0.218 & 2.98\X \\
+X1  & 69{,}839{,}352  & 53{,}843{,}942  & 1.297 & 0.184 & 2.52\X \\
+X1m & 23{,}048{,}596  & 18{,}730{,}835  & 1.231 & 0.558 & 7.64\X \\
+X1o & 15{,}903{,}974  & 13{,}971{,}880  & 1.138 & 0.809 & \textbf{11.07\X} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includestandalone[width=\columnwidth]{figures/cycles}
+\caption{Block cycles per layer on the RTL; labels give the total and the speedup over B0.}
+\label{fig:cycles}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Per-layer cycles ($\times10^6$) and speedups.}
+\label{tab:layers}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Layer & B0 & B2 & X1o & X1o/B0 & X1o/B2 \\
+\midrule
+expand $1{\times}1$  & 63.58 & 25.02 & 5.44 & 11.69\X & 4.60\X \\
+depthwise            & 50.49 & 11.27 & 4.24 & 11.91\X & 2.66\X \\
+project $1{\times}1$ & 57.35 & 20.85 & 4.27 & 13.44\X & 4.89\X \\
+residual             & 4.67  & 1.96  & 1.96 & 2.38\X  & 1.00\X \\
+\midrule
+total                & 176.08 & 59.09 & 15.90 & 11.07\X & \textbf{3.72\X} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Tables~\ref{tab:block3}--\ref{tab:layers} and Fig.~\ref{fig:cycles} show the end-to-end
+results. Separating software from ISA changes the conclusion. The midterm X1 (2.52\X\ over B0)
+is \emph{slower} than the optimized scalar B2 (0.85\X). Most of X1's apparent gain therefore
+came from restructuring the code, not from the instructions (B1$\rightarrow$B2 alone is
+2.82\X). Measured fairly, the instructions give \textbf{3.72\X} (X1o versus B2): 4.6--4.9\X\
+on the $1{\times}1$ layers and 2.66\X\ on depthwise. The residual add uses the same scalar code
+on both sides. Both ``end-to-end $\ge1.5\times$'' readings are met: 2.52\X\ (X1/B0) and 3.72\X\
+(X1o/B2). This figure is conservative, not an upper bound: B2 still loses 2.06\,M cycles to
+load-use stalls in its $1{\times}1$ layers, which we did not tune further.
+
+\textbf{Incremental contribution.} The task asks to evaluate one instruction on top of the other,
+so we built a block-level variant with \insn{xqmac8} only (X1m: same optimized software as X1o,
+requantization in scalar code; Table~\ref{tab:incr}). \insn{xqmac8} alone takes the block from
+59.09\,M (B2) to 23.05\,M cycles, 2.56\X. Adding \insn{xqrequant} takes it to 15.90\,M, a
+further 1.45\X; the two factors multiply to the 3.72\X\ of X1o versus B2. Of the 43.19\,M cycles
+saved against B2, 83.5\% come from \insn{xqmac8} and 16.5\% from \insn{xqrequant} in this
+order of introduction. \insn{xqrequant} matters more once the multiplies are cheap: it brings
+the expand and project layers a further 1.61\X\ and 1.26\X, and the depthwise stage 1.64\X\ through the
+fused bias+requantize pass. At kernel level (Spike, fused $1{\times}1$ layer) the instruction
+count falls 2.82\X\ with \insn{xqmac8} and a further 1.49\X\ with \insn{xqrequant}.
+
+\begin{table}[t]
+\centering
+\caption{Incremental evaluation on the complete block (RTL cycles, $\times10^6$): X1m adds \insn{xqmac8} to B2, X1o adds \insn{xqrequant}.}
+\label{tab:incr}
+\setlength{\tabcolsep}{3.5pt}
+\adjustbox{max width=\columnwidth}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Layer & B2 & X1m & X1o & B2/X1m & X1m/X1o \\
+\midrule
+expand $1{\times}1$  & 25.02 & 8.75 & 5.44 & 2.86\X & 1.61\X \\
+depthwise            & 11.27 & 6.97 & 4.24 & 1.62\X & 1.64\X \\
+project $1{\times}1$ & 20.85 & 5.37 & 4.27 & 3.88\X & 1.26\X \\
+residual             & 1.96  & 1.96 & 1.96 & 1.00\X & 1.00\X \\
+\midrule
+total                & 59.09 & 23.05 & 15.90 & 2.56\X & 1.45\X \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{Requantization cost per output element} (RTL, $8\times8$ kernel, 4,608 outputs): the
+scalar kernel needs 19.2 instructions and 27.2 cycles per element; with \insn{xqrequant} 11.2
+instructions and 13.2 cycles; fused with the bias add, 13.3 instructions and 18.3 cycles in
+scalar code against 5.8 instructions and 6.9 cycles with \insn{xqrequant}. For the plain
+requantize kernel the Spike count (1.62\X) is 4.8\% below the RTL \texttt{minstret} (88{,}331 for B0),
+probably because of data-dependent saturation branches in the two harnesses; the RTL count (1.72\X) is
+the authoritative one.
+
+\subsection{Hardware cost and performance per area}
+\label{sec:synth}
+
+\begin{table}[t]
+\centering
+\caption{Synopsys DC (topographical), SAED32 RVT, 1\,GHz constraint, \texttt{MAXOPT=1}.
+Main pair: rv64imc without caches (\texttt{syn\_sram\_imc[\_xqnn]}); the second pair is the course reference core.}
+\label{tab:synth}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Config. & Area ($\mu$m$^2$) & Crit.\ path & $F_{\max}$ \\
+\midrule
+rv64imc, stock & 163{,}562.50 & 1.931\,ns & 518\,MHz \\
+rv64imc + Xqnn & 183{,}956.04 & 2.333\,ns & 429\,MHz \\
+$\Delta$       & +20{,}393.5 (\textbf{+12.5\%}) & +20.8\% & $-$17.2\% \\
+\midrule
+ref.\ core, stock & 3{,}381{,}216.58 & 1.968\,ns & 508\,MHz \\
+ref.\ core + Xqnn & 3{,}390{,}499.70 & 2.380\,ns & 420\,MHz \\
+$\Delta$       & +9{,}283 (+0.27\%) & +20.9\% & $-$17.3\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:synth} gives the synthesis results. The main pair is the \texttt{rv64imc}
+core that the cycle counts come from: M extension, Zca, counters, no caches, no branch
+predictor, with the external bus interface of the course flow and no memory macros. Xqnn adds
+20{,}394\,\textmu m$^2$ (+12.5\%) to its 163{,}563\,\textmu m$^2$, split into +19{,}903 of
+combinational logic (eight $8{\times}8$ multipliers, the adder tree, the requantize datapath,
+the third read port and one forwarding mux) and +490 of sequential logic (+65 flops). The
+critical path grows by 20.8\%, so $F_{\max}$ falls by about a sixth. The wall-clock speedup over B2
+is $3.716\times(1.931/2.333)=\mathbf{3.07}\times$ against 3.72\X\ in cycles. Performance per area
+is $3.72/1.125=\mathbf{3.30}$ in cycles and $3.07/1.125=\mathbf{2.73}$ in time. Against the naive B0
+baseline the end-to-end gain is $11.07\times0.828=9.16\times$ in time.
+
+The stock critical path contains no full-adder cells. The Xqnn path contains five
+\texttt{FADD} cells in a row, the carry-save tree of a multiplier array, followed by a carry
+chain and clamp logic of roughly 1.4\,ns. This is consistent with the single-cycle
+\insn{xqmac8}/\insn{xqrequant} datapath becoming critical, but registers are renamed by
+retiming (\texttt{MAXOPT=1}), so the report does not name the instruction.
+
+\emph{Caveats.} (i)~The synthesized core differs from the Verilator core in its memory
+interface: synthesis uses the course's bus-based frame (\texttt{BUS\_SUPPORTED=1}) with
+the I/D caches switched off, whereas the Verilator runs use on-chip IROM/DTIM. The logic of the
+pipeline is the same. (An attempt with IROM/DTIM in synthesis (\texttt{syn\_rv64imc}) failed: nothing drove the
+memories and the tool removed the whole core, reporting zero cell area.) (ii)~The first pair
+(\texttt{syn\_sram\_rv64gc\_noAtomic}) has no M extension and includes caches, Zb*/Zk* and a
+branch predictor; its large denominator makes the area overhead look negligible (+0.27\%),
+so we do not use it for the area figure. Its +20.9\% critical-path increase agrees with the
+main pair. (iii)~All four runs violate the 1\,GHz constraint (slack $-0.96$ to $-1.41$\,ns) and use
+\texttt{MAXOPT=1} (flattened, retimed), so absolute area and delay depend on the area/timing
+trade-off the tool picked, and no per-module area was extracted. (iv)~A two-cycle
+\insn{xqrequant} that reuses the existing MDU stall mechanism would take the longest path out
+of Execute at the cost of one stall per \insn{xqrequant}. It is documented as the fix but not
+implemented.
+
+\subsection{Where the cycles go after optimization}
+In X1o the remaining cycles split into expand 34.2\%, depthwise 26.7\%, project 26.8\% and
+residual 12.3\%. Of the cycles, 1.93\,M (12.1\%) are lost beyond one per instruction:
+11,955 load-use stalls (down from 1,354,754 in X1, thanks to the early loads), 357,650
+store$\rightarrow$load stalls, and $\approx$1.56\,M inferred taken-branch flushes (the core has
+no predictor). In B2, by contrast, 8.22\,M cycles are lost, 2.06\,M of them to load-use
+stalls.
+
+% =====================================================================
+\section{Extension X2: Post-Increment Packed Load}
+\label{sec:x2}
+After X1, the ALU becomes the largest instruction class (51\% in conv $1{\times}1$ on Spike):
+address generation, loop control and the $z\sum w$ correction. We therefore designed
+\insn{xqld8pi rd, (rs1)}: $\mathit{rd}\leftarrow\mathrm{mem}_{64}[\mathit{rs1}]$;
+$\mathit{rs1}\leftarrow\mathit{rs1}+8$ (custom-0, \texttt{funct7=2}). It is implemented as a C
+model and in Spike, and verified bit-exact with directed and random tests.
+
+\textbf{Attempt A (negative).} Dropping the instruction into the X1o gather loop made the fused
+$8{\times}8$ layer \emph{worse}: 105,952$\rightarrow$107,616 kernel instructions (+1.6\%).
+Loads halved (34,858$\rightarrow$17,833), but each 4-channel group needs four independent row
+pointers, which costs about 4,608 extra ALU copies. The loop body is only 3 chunks long
+($c_{\mathrm{in}}{=}24$), so this setup is never paid back.
+
+\textbf{Attempt B (positive).} We repacked the weights offline so that the four rows of an
+output-channel group are interleaved chunk by chunk. One pointer then streams a whole group
+(Table~\ref{tab:x2}). Repacking alone saves 4.2\%. Using the instruction on the weight stream
+saves another 8.2\% (loads 34,031$\rightarrow$19,055, ALU 69,820$\rightarrow$63,806). All
+modes equal the scalar reference, and two deliberate corruptions of the repacking (row order,
+byte order) are caught.
+
+\begin{table}[t]
+\centering
+\caption{X2 on the fused $1{\times}1$ layer ($8\times8$, Spike, kernel-only).}
+\label{tab:x2}
+\setlength{\tabcolsep}{3.5pt}
+\adjustbox{max width=\columnwidth}{%
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Variant & Instr. & vs X1o \\
+\midrule
+X1o (shipped)                                    & 105{,}952 & --- \\
+A: \insn{xqld8pi} on activations + 4 row pointers & 107{,}616 & +1.6\% \\
+B: packed weights, plain loads                   & 101{,}504 & $-$4.2\% \\
+B: packed + \insn{xqld8pi} (act.\ + weights)     & 96{,}897  & $-$8.5\% \\
+B: packed + \insn{xqld8pi} (weights only)        & \textbf{93{,}186} & $\mathbf{-12.0\%}$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\emph{Limits.} These are instruction counts only. \insn{xqld8pi} writes two registers, and the
+CV-Wally register file has one write port. An RTL version needs a second write port with its
+own forwarding and hazard logic, so its cycle, area and $F_{\max}$ effects are unmeasured.
+
+% =====================================================================
+\section{Discussion: The Next Bottleneck}
+\label{sec:next}
+The progression B0 $\rightarrow$ B2 (software, 2.98\X) $\rightarrow$ X1o (ISA, 3.72\X)
+$\rightarrow$ X2 (ISA level, $-$12\% instructions) points to three remaining limits.
+(1)~\emph{The $1{\times}1$ layers} still take 61\% of the cycles. They pay per-pixel address
+generation for the gather, and \insn{xqrequant}'s store is followed by a dependent load (the
+357\,k store$\rightarrow$load stalls). \insn{xqld8pi} with packed weights attacks the address
+part.
+(2)~\emph{Depthwise} (26.7\%) uses only 3 of the 8 \insn{xqmac8} lanes per kernel row. A 9-tap
+depthwise dot-product instruction, or a two-row packing, would use the lanes better.
+(3)~\emph{Control flow}: $\approx$1.56\,M flush cycles in a core without a branch predictor.
+Hardware loops would remove both the loop branches and the counter updates.
+On the hardware side, the single-cycle Execute datapath now limits $F_{\max}$. Pipelining
+\insn{xqrequant} over two cycles is the next step before any of the above.
+
+\textbf{Threats to validity.} The RTL configuration uses ideal single-cycle memory, so it
+isolates core effects and does not capture cache behavior. The synthesized core uses the course's bus
+interface instead of on-chip memories (Section~\ref{sec:synth}). The Xqmac8 kernels are specialized for
+$c_{\mathrm{in}}\in\{24,72\}$ and 8-byte aligned rows. Accuracy is checked against our own
+quantized reference, not against ImageNet top-1.
+
+% =====================================================================
+\section{Targets and Reproducibility}
+\begin{table}[t]
+\centering
+\caption{Project targets.}
+\label{tab:targets}
+\begin{tabular}{@{}p{4.6cm}l@{}}
+\toprule
+Target & Result \\
+\midrule
+Kernel output matches reference & byte-exact, Spike + RTL \\
+Directed + randomized Xqmac tests & 14{,}575 RTL checks, pass \\
+No floating-point instruction & \texttt{-march=rv64imc} \\
+$\ge2\times$ dyn.\ instr.\ (GEMM)  & 5.05\X\ \checkmark \\
+$\ge2\times$ kernel cycles         & 4.67\X\ \checkmark \\
+$\ge1.5\times$ end-to-end block    & 2.52\X\ / 3.72\X\ \checkmark \\
+Microbench + 2 operators + 1 block & gemm32, $1{\times}1$, dw, block \checkmark \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:targets} summarizes the targets. All Spike and RTL numbers were regenerated from
+a clean state on 2026-12-17 and matched the stored CSVs row for row.
+\file{scripts/measure_phase4.sh} reproduces \file{results/phase4_instruction_mix.csv}, and
+\file{scripts/rtl_run_all.sh} builds both RTL configurations, runs the unit, equivalence,
+kernel and block tests, and writes \file{results/phase6_rtl_cycles.csv}. The synthesis was run
+on the course workstation (Synopsys DC X-2025.06) and cannot run locally; its raw
+\texttt{area}/\texttt{timing}/\texttt{qor} reports are stored in
+\file{results/synth/}. AI assistance is documented in \file{AI_USAGE.md}.
+
+% =====================================================================
+\section{Conclusion}
+Two small instructions, a packed INT8 MAC with an in-GPR accumulator and a fused requantize,
+turn a branch- and overhead-dominated scalar kernel into a dense one. MACs per cycle rise
+from 0.073 to 0.809 on a complete MobileNetV3 block. Measured against an equally optimized
+scalar baseline, they deliver 3.72\X\ fewer cycles for +12.5\% area. The single-cycle Execute
+implementation costs 17\% of $F_{\max}$, which leaves 3.07\X\ in wall-clock time and 2.73\X\ per unit area. The
+measurements show that software restructuring and ISA support must be evaluated together. They
+also show that the next gains lie in address generation, depthwise lane utilization and
+pipelining the new datapath.
+
+\begin{thebibliography}{9}
+\bibitem{mnv3} A.~Howard \emph{et al.}, ``Searching for MobileNetV3,'' in \emph{Proc.\ ICCV}, 2019.
+\bibitem{quant} B.~Jacob \emph{et al.}, ``Quantization and training of neural networks for
+efficient integer-arithmetic-only inference,'' in \emph{Proc.\ CVPR}, 2018.
+\bibitem{wally} D.~Harris \emph{et al.}, \emph{RISC-V System-on-Chip Design}. Morgan
+Kaufmann, 2025 (CORE-V Wally, \url{https://github.com/openhwgroup/cvw}).
+\bibitem{spike} RISC-V ISA Simulator (Spike), \url{https://github.com/riscv-software-src/riscv-isa-sim}.
+\end{thebibliography}
+
+\end{document}

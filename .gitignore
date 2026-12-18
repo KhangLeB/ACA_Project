@@ -14,3 +14,22 @@ build/
 # Internal progress-tracking note (not a required deliverable) - kept locally for reference,
 # intentionally not tracked/committed to GitHub.
 STATUS.md
+
+# Course-provided EDA tool scripts/tutorial for the workstation (Synopsys DC) - not our own work,
+# kept locally for reference only, not a deliverable.
+EDA_tool/
+scripts.zip
+slides/ILLUSTRATIONS_DETAILED_GUIDE.md
+slides/ILLUSTRATIONS_DETAILED_GUIDE.pdf
+slides/MidtermProject1.pptx
+slides/presenter_script_en.md
+slides/slide_outline_en.md
+slides/slide_outline_en.pdf
+
+
+# LaTeX build products of report/ (main.pdf and figures/*.pdf are kept as deliverables)
+*.aux
+*.synctex.gz
+*.fls
+*.fdb_latexmk
+*.tgz
