@@ -1,5 +1,9 @@
 # ISA Extension Design
 
+Configuration names follow the project spec (B0 baseline, B1 software-optimized, X1 = B1 + Xqmac8/Xqrequant,
+X1⁻ = X1 without Xqrequant, X2 = X1 + Xqld8pi); "midterm split" and "midterm Xq" are the midterm kernels.
+Scripts and CSV files use the older labels; see the mapping table in README.md.
+
 ## Model & Quantization Scheme (Phase 1, decided 2026-09-10)
 
 - **Model**: MobileNetV3-Large (torchvision pretrained, ImageNet1K_V2 weights), 5.48M params —
@@ -55,11 +59,11 @@ against the scalar `conv1x1_int` reference plus directed edge-case tests
 **Phase 4 step 2 done (2026-10-07):** both instructions implemented as a real Spike extension
 (`src/spike_ext/xqnn.cc`, custom-0 opcode 0x0b) and emitted from the kernel via `.insn` inline asm
 (`-DXQMAC_USE_INSN`). Functionally verified bit-exact (`scripts/build_and_run_xqmac_insn.sh`) and
-measured **4.13× dynamic-instruction reduction** for conv1x1 (B0 970k → X1 235k; 13,824 retired
+measured **4.13× dynamic-instruction reduction** for conv1x1 (B0 970k → midterm Xq 235k; 13,824 retired
 xqmac8 = 8 MACs each), **1.55×** for requantize (Xqrequant), and **1.21×** for depthwise from the
-B1 interior/border software split (branches 28%→21%) — meets the required ≥2× GEMM/FC target
+midterm interior/border software split (branches 28%→21%) — meets the required ≥2× GEMM/FC target
 (`scripts/measure_phase4.sh`, `results/phase4_instruction_mix.csv`, EXPERIMENTS.md 2026-10-07).
-X1's new dominant category is ALU (51%: address generation, loop control, `zp·colsum` correction),
+With the midterm Xq kernels the new dominant category is ALU (51%: address generation, loop control, `zp·colsum` correction),
 motivating hardware-loop / post-increment / fused extensions next. Remaining before midterm: push
 Phase 3+4 to GitHub and write the report; then CV-Wally RTL.
 
@@ -149,7 +153,7 @@ Verification (Verilator, `scripts/rtl_run_all.sh`):
   `rd == rs1`, `rd == rs2`, `rd = x0`, a flushed wrong-path instruction. Mutating the forwarding, the
   stall, the sign extension or the rounding in the RTL makes this test fail (checked).
 - `conv1x1_xqmac`/`requantize_per_channel_xq` produce byte-identical results to the scalar kernels on the
-  core, and the complete 56x56 block3 reproduces the Python golden output with B0, B1 and X1 kernels.
+  core, and the complete 56x56 block3 reproduces the Python golden output with every kernel variant.
 
 Known limits and open risks (measured in Phase 6b, 2026-12-16/18, Design Compiler on the course workstation; raw
 reports in `results/synth/`):
@@ -165,15 +169,15 @@ reports in `results/synth/`):
 - The cycle numbers use the ideal-memory `rv64imc` config (1-cycle DTIM/IROM, no caches, no branch
   predictor), so they isolate core effects; cache and memory effects are a separate extension.
 
-## Software-optimized kernels (B2 and X1o)
+## Software-optimized kernels (B1 and X1)
 
-The midterm B1 (interior/border depthwise split, 1.21x on Spike) only removed boundary-check branches and left
+The midterm split (interior/border depthwise split, 1.21x on Spike) only removed boundary-check branches and left
 the inner loops naive. To measure the ISA gain against a fair software baseline, the same techniques are applied
-to the scalar kernels (B2, no new instruction) and to the kernels using Xqmac8/Xqrequant (X1o). B1 and X1 are
+to the scalar kernels (B1, no new instruction) and to the kernels using Xqmac8/Xqrequant (X1). The midterm kernels are
 kept unchanged so the midterm numbers stay reproducible. All new kernels are bit-identical to the reference
 kernels (`src/kernel_test/main.c`, `scripts/build_and_run_kernel_test.sh`, plus the golden block3 comparison).
 
-- `depthwise_conv3x3_int_b2` (B2 and X1o): the 9 weights and the 3x3 window stay in registers, so each output
+- `depthwise_conv3x3_int_b2` (B1 and X1): the 9 weights and the 3x3 window stay in registers, so each output
   costs 3 loads and 9 multiplies. The zero point is subtracted once: `sum((a-z)w) = sum(a*w) - z*sum(w)`, which
   also makes padding free (a padded tap reads as `z` and contributes `z*w - z*w = 0`): missing rows come from a
   zero-point row, the first and last column start/end the sliding window at `z`. No per-tap boundary test.
@@ -182,29 +186,29 @@ kernels (`src/kernel_test/main.c`, `scripts/build_and_run_kernel_test.sh`, plus 
   the scalar version computes the shift and rounding constant once per channel, the Xqrequant version packs the
   `rs2` parameters once per channel and issues two loads before the two instructions that use them (the
   compiler cannot schedule loads across the inline asm, so a single load stalls the consumer every iteration).
-- `conv1x1_int_requant` (B2): the whole 1x1 layer as one kernel (conv + bias + requantize, no int32 buffer):
+- `conv1x1_int_requant` (B1): the whole 1x1 layer as one kernel (conv + bias + requantize, no int32 buffer):
   4 output channels x 2 pixels per pass (8 live accumulators), `c_in` = 24 and 72 specialised as constants, and
   `off[oc] = bias[oc] - zp_in*sum(w[oc])` folded in once.
-- `conv1x1_xqmac_requant` (X1o): same fusion with Xqmac8. Per pixel the activations are gathered once; four
+- `conv1x1_xqmac_requant` (X1): same fusion with Xqmac8. Per pixel the activations are gathered once; four
   output channels are computed per pass (one activation load and four weight loads feed four `xqmac8`),
   accumulators stay in 64-bit registers (`xqmac8_64`, no `sext.w` between instructions), `xqrequant` writes int8
   directly, and `c_in` = 24 and 72 are compiled as constants so the weight-row offsets become immediates.
   `xq_ld8_early` (volatile load) keeps the loads ahead of the asm.
-- `depthwise_conv3x3_xq` (X1o): `xqmac8` is a dot product, so one instruction computes one kernel row of one
+- `depthwise_conv3x3_xq` (X1): `xqmac8` is a dot product, so one instruction computes one kernel row of one
   output (3 taps in lanes 0..2, weights packed as `[w0 w1 w2 0 0 0 0 0]`; the unused lanes multiply zero), three
   instructions per output. The windows are built from byte shifts of aligned 64-bit words and their neighbours
   (`c<<8 | p>>56`, `c>>8 | n<<56`), so there are no misaligned loads; the border words are filled with the zero
   point, and the accumulator starts at `-zp*sum(w)` like the scalar version. Requires `w_dim % 8 == 0` and 8-byte
-  aligned rows; otherwise it calls the B2 kernel.
-- `residual_add_requant` (B2 and X1o): the shift and rounding are hoisted out of the loop and the two rescalings
+  aligned rows; otherwise it calls the B1 kernel.
+- `residual_add_requant` (B1 and X1): the shift and rounding are hoisted out of the loop and the two rescalings
   are inlined (the original per-element helper calls cost 62 cycles per element, now 26).
-- Limits: `2 <= w_dim <= 256` for the B2 depthwise kernel; `c_out <= 512` and `c_in <= 512` for the fused 1x1
+- Limits: `2 <= w_dim <= 256` for the B1 depthwise kernel; `c_out <= 512` and `c_in <= 512` for the fused 1x1
   kernels; the Xqmac8 kernels need 8-byte aligned weight rows on a core without misaligned loads (`c_in % 8 == 0`
   and an aligned `w`), as the CV-Wally config here; the Xqrequant versions need `31 - shift` in [1, 62].
 
 ## X2: `Xqld8pi` post-increment load (Phase 6c, tried and measured negative)
 
-**Motivation**: after B2/X1o, the fused 1x1 layers are 61% of X1o's cycles (EXPERIMENTS.md 2026-12-01 step 3);
+**Motivation**: after B1/X1, the fused 1x1 layers are 61% of X1's cycles (EXPERIMENTS.md 2026-12-01 step 3);
 their inner loop still issues one address-increment instruction per packed operand per 8-byte chunk (5 operands
 in `conv1x1_xq_core`: the activation vector and 4 weight rows).
 

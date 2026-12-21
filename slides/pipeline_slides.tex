@@ -1,0 +1,55 @@
+% Slide version of the pipeline figure: only what DESIGN.md ("CV-Wally RTL implementation") states.
+% 5-stage in-order pipeline F D E M W; new: decode of custom-0 (XqE bit), 3rd register-file read port (rd),
+% Xqnn unit in Execute (combinational, 1 cycle) next to the ALU, XqE selects its result instead of the ALU result.
+% Standalone: pdflatex pipeline_slides.tex
+\documentclass[tikz,border=6pt]{standalone}
+\usetikzlibrary{arrows.meta}
+\begin{document}
+\begin{tikzpicture}[font=\sffamily,>={Latex[length=2.4mm]},line width=0.9pt]
+\tikzset{
+  stage/.style={draw=gray!60, fill=gray!12, rounded corners=3pt, minimum width=3.4cm, minimum height=0.85cm, font=\sffamily\bfseries},
+  blk/.style={draw, rounded corners=3pt, fill=white, align=center, inner sep=5pt},
+  new/.style={blk, fill=orange!22, draw=orange!75!black},
+  lbl/.style={font=\sffamily\small, inner sep=2pt},
+  nw/.style={draw=orange!75!black, line width=1.3pt},
+}
+% ---- stages
+\node[stage] (F) at (0,0)    {Fetch};
+\node[stage] (D) at (4.2,0)  {Decode};
+\node[stage] (E) at (9.2,0)  {Execute};
+\node[stage] (M) at (14.4,0) {Memory};
+\node[stage] (W) at (18.4,0) {Writeback};
+\foreach \a/\b in {F/D, D/E, E/M, M/W} \draw[->, gray!70] (\a) -- (\b);
+
+% ---- Decode
+\node[new, minimum width=3.2cm] (dec) at (4.2,-1.5) {Decoder\\\small custom-0 $\to$ XqE};
+\node[blk, minimum width=3.2cm, minimum height=2.5cm] (rf) at (4.2,-4.0) {};
+\node[font=\sffamily\bfseries] at (4.2,-3.05) {Register file};
+\node[lbl, anchor=east] at (5.75,-3.6) {read rs1};
+\node[lbl, anchor=east] at (5.75,-4.2) {read rs2};
+\node[lbl, anchor=east, text=orange!60!black, font=\sffamily\small\bfseries] at (5.75,-4.8) {read rd (new)};
+
+% ---- Execute
+\node[blk, minimum width=3.0cm, minimum height=0.9cm] (alu) at (9.2,-2.2) {ALU};
+\node[new, minimum width=3.0cm] (xq) at (9.2,-4.4) {Xqnn unit (new)\\\small xqmac8 / xqrequant\\\small 1 cycle};
+\node[new, minimum width=1.3cm] (mux) at (12.0,-3.3) {mux\\\small XqE};
+
+% rs1 and rs2 go to both the ALU and the Xqnn unit
+\draw[->] (5.8,-3.6) -- (6.5,-3.6) |- (7.7,-2.05);
+\draw[->] (6.5,-3.6) |- (7.7,-4.05);
+\draw[->] (5.8,-4.2) -- (6.9,-4.2) |- (7.7,-2.35);
+\draw[->] (6.9,-4.2) |- (7.7,-4.45);
+\fill (6.5,-3.6) circle (1.6pt); \fill (6.9,-4.2) circle (1.6pt);
+\node[lbl, anchor=south] at (6.7,-1.95) {rs1, rs2};
+% rd only to the Xqnn unit
+\draw[->, nw] (5.8,-4.8) -- (7.7,-4.8);
+\node[lbl, text=orange!60!black, anchor=north] at (6.8,-4.85) {rd (old sum)};
+
+% results
+\draw[->] (alu.east) -| (12.0,-2.85);
+\draw[->, nw] (xq.east) -| (12.0,-3.75);
+\node[blk, draw=gray!60, text=gray!40!black, font=\sffamily\small] (rest) at (14.4,-3.3) {result $\to$ rd\\(Memory, Writeback\\unchanged)};
+\draw[->] (mux.east) -- (rest.west);
+\draw[->, gray!70] (M.south) -- (rest.north);
+\end{tikzpicture}
+\end{document}

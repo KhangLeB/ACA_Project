@@ -1,5 +1,9 @@
 \documentclass[aspectratio=169,10pt]{beamer}
 \usepackage{booktabs}
+\usepackage{array}
+\usepackage{CJKutf8}
+\usepackage{tikz}
+\usetikzlibrary{positioning}
 \usetheme{default}
 \usecolortheme{seahorse}
 \setbeamertemplate{navigation symbols}{}
@@ -8,110 +12,194 @@
 \setbeamercolor{frametitle}{fg=acc}
 \setbeamerfont{frametitle}{series=\bfseries,size=\Large}
 \newcommand{\insn}[1]{\texttt{#1}}
+\newcommand{\src}[1]{\par\vfill{\raggedright\tiny\color{gray}Source: #1}}
 \title{Accelerating Quantized NN Inference\\on RV64IMC with \texttt{Xqmac8} / \texttt{Xqrequant}}
 \subtitle{MobileNetV3-Large \texttt{features[3]} (56$\times$56), W8A8, bare-metal CV-Wally}
-\author{Li Jia-Kang}
-\institute{NTHU --- Advanced Computer Architecture}
+\author{\begin{CJK}{UTF8}{bsmi}黎家康\end{CJK}}
+\institute{Student ID: 115165426}
 \date{}
 \begin{document}
 \begin{frame}[plain]\titlepage\end{frame}
 
-% ---- 1 min
-\begin{frame}{1. Problem: where do the cycles go?}
+% ---- 50 s
+\begin{frame}{1. Midterm recap: instruction counts on Spike}
+\centering
+\begin{tikzpicture}[lay/.style={draw=acc,fill=acc!8,rounded corners=2pt,align=center,minimum width=2.6cm,minimum height=0.9cm,font=\scriptsize},>=stealth,node distance=0.4cm]
+\node[lay] (e) {\textbf{expand 1$\times$1}\\24 $\to$ 72 channels\\mixes channels per pixel};
+\node[lay,right=of e] (d) {\textbf{depthwise 3$\times$3}\\72 channels\\3$\times$3 filter per channel};
+\node[lay,right=of d] (p) {\textbf{project 1$\times$1}\\72 $\to$ 24 channels\\compresses back};
+\node[lay,right=of p] (r) {\textbf{residual add}\\output + block input};
+\coordinate[left=0.7cm of e] (in);
+\node[font=\scriptsize,above=0pt of in] {input};
+\draw[->] (in)--(e); \draw[->] (e)--(d); \draw[->] (d)--(p); \draw[->] (p)--(r);
+\draw[->,gray] ([xshift=0.25cm]in) -- ++(0,-0.62) -| (r.south);
+\end{tikzpicture}\\[1pt]
+{\scriptsize The 4 layers of the block (input and output: 56$\times$56 pixels, 24 channels). Every layer ends with \textbf{requantize} (int32 $\to$ INT8).}
+
+\vspace{2pt}
+\footnotesize\raggedright
+Midterm profiling (Spike): only 11--13\% of the instructions were \texttt{mul}; depthwise was 28\% branches; 12--26\% were single-byte loads.
+
+\vspace{3pt}
+\centering
+\renewcommand{\arraystretch}{1.05}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Kernel (standalone, 8$\times$8, real channels) & B0 & Midterm version & Reduction \\ \midrule
+conv 1$\times$1 (expand, 24$\to$72 ch) & 970\,K & \textbf{X1 (midterm)}: 235\,K & \textbf{4.13$\times$} \\
+requantize (72 ch)    &  85\,K & \textbf{X1 (midterm)}: \;\,55\,K & 1.55$\times$ \\
+depthwise 3$\times$3 (72 ch) & 840\,K & \textbf{B1 (midterm)}: 695\,K & 1.21$\times$ \\ \bottomrule
+\end{tabular}
+
+\vspace{3pt}
+\raggedright
+\begin{block}{Labels used at the midterm}
+\footnotesize
+\textbf{B0} = naive scalar RV64IMC code (the baseline).\\
+\textbf{B1 (midterm)} = B0 + depthwise split into interior/border to remove the per-tap boundary branch. Software only, depthwise only.\\
+\textbf{X1 (midterm)} = B0 + \insn{xqmac8} in the inner loop of the 1$\times$1 layers + \insn{xqrequant} for requantize; depthwise uses the B1 (midterm) split kernel; residual unchanged.
+\end{block}
+\textbf{Open issue after the midterm:} depthwise stayed the 2nd bottleneck (only 1.21$\times$).
+\end{frame}
+
+% ---- 40 s
+\begin{frame}{2. The two custom instructions}
 \begin{columns}[T]
-\column{.55\textwidth}
-\begin{itemize}\setlength\itemsep{4pt}
-\item One MobileNetV3 block: expand 1$\times$1 $\to$ depthwise 3$\times$3 $\to$ project 1$\times$1 $\to$ residual
-\item \textbf{12.87 M} INT8 MACs, int32 accumulate, then requantize to INT8
-\item Naive scalar B0: \textbf{176.1 M cycles} on CV-Wally RTL
-\item Profile (Spike): only ${\sim}$8\% of instructions are \texttt{mul}; 12 instructions per \texttt{mul}
-\item $\Rightarrow$ the cost is loads, address arithmetic, loop branches and the requantize chain, not the multiplier alone
-\end{itemize}
-\column{.42\textwidth}
-\begin{block}{Two levers}
-\textbf{Software:} depthwise split, loop reorder, fused requantize (B2)\\[3pt]
-\textbf{ISA:} custom instructions (X1), plus both together (X1o)
+\column{.49\textwidth}
+\begin{block}{\insn{xqmac8 rd, rs1, rs2}}
+\small
+\texttt{rd $\leftarrow$ rd + $\sum_{i=0}^{7}$ rs1.s8[i]$\cdot$rs2.s8[i]}\\[3pt]
+\texttt{rs1}: 8 signed INT8 activations (one 64-bit register)\\
+\texttt{rs2}: 8 signed INT8 weights\\
+\texttt{rd}: the int32 running sum\\[3pt]
+$\Rightarrow$ \textbf{8 multiply-accumulates in one instruction}.\\
+Targets midterm bottlenecks: few \texttt{mul}, byte-wise loads.
+\end{block}
+\column{.49\textwidth}
+\begin{block}{\insn{xqrequant rd, rs1, rs2}}
+\small
+\texttt{rs1}: int32 accumulator\\
+\texttt{rs2}: packed scale, shift, zero-point, ReLU flag\\[3pt]
+multiply by the fixed-point scale $\to$ round $\to$ shift $\to$ + zero-point $\to$ saturate to INT8\\[3pt]
+$\Rightarrow$ \textbf{the whole requantize chain in one instruction}.\\
+Needed for every output value, before the next layer.
 \end{block}
 \end{columns}
 \end{frame}
 
-% ---- 1.5 min
-\begin{frame}{2. The ISA extension}
-\begin{description}\setlength\itemsep{5pt}
-\item[\insn{xqmac8 rd,rs1,rs2}] \texttt{rd += $\sum_{i=0}^{7}$ rs1.s8[i]$\cdot$rs2.s8[i]} \\ 8 signed INT8 MACs and the accumulate in one instruction. \texttt{custom-0}, funct3=111.
-\item[\insn{xqrequant rd,rs1,rs2}] fused multiply by fixed-point scale, round, shift, add zero-point, saturate to INT8. Replaces ${\sim}$18 scalar instructions.
-\item[\insn{xqld8pi}] load 8 bytes + post-increment pointer. Evaluated on Spike only (needs a second regfile write port): \textbf{not} built in RTL.
-\end{description}
+% ---- 50 s
+\begin{frame}{3. Final phase: goals and configurations}
+\small
+\textbf{New in the final phase:} the full 56$\times$56 block (\textbf{12.87 M} INT8 MACs) $\cdot$ \textbf{cycles on the CV-Wally RTL} instead of Spike instructions $\cdot$ both instructions built into the pipeline $\cdot$ optimized software for \textbf{every} layer $\cdot$ area and timing (Synopsys DC).
+
 \vspace{4pt}
-\begin{alertblock}{Design choice}
-Accumulator lives in the \textbf{GPR} (\texttt{rd}), so no new register file and no new state: only a 3rd read port.
-\end{alertblock}
-\end{frame}
-
-% ---- 1 min
-\begin{frame}{3. Microarchitecture}
-\centering
-\includegraphics[width=.72\textwidth]{../report/figures/pipeline.pdf}\\[2pt]
-\footnotesize Single-cycle Execute unit (8 multipliers + adder tree); \texttt{ForwardCE} and load-use stall term extended for the 3rd operand.
-\end{frame}
-
-% ---- 2 min
-\begin{frame}{4. Result: cycles on RTL (Verilator)}
-\begin{columns}[c]
-\column{.58\textwidth}
-\includegraphics[width=\textwidth]{../report/figures/cycles.pdf}
-\column{.40\textwidth}
-\begin{itemize}\setlength\itemsep{4pt}
-\item X1o = Xqnn + re-optimized software: \textbf{11.07$\times$} vs.\ B0, \textbf{3.72$\times$} vs.\ best scalar (B2)
-\item Hardware alone (X1) is only 2.52$\times$: the depthwise stage needs the software rewrite to benefit
-\item Incrementally: \insn{xqmac8} alone 2.56$\times$ over B2, \insn{xqrequant} adds another 1.45$\times$
-\item Per stage vs.\ B0 $\to$ X1o: expand 4.6$\times$, depthwise 2.7$\times$, project 4.9$\times$
-\item Output bit-exact; RTL test: \textbf{14,575 checks pass}
-\end{itemize}
-\end{columns}
-\end{frame}
-
-% ---- 1.5 min
-\begin{frame}{5. Cost: area and timing (Synopsys DC, SAED32)}
-\centering
-\begin{tabular}{lrrr}
+\centering\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{@{}lll r@{}}
 \toprule
-rv64imc, no caches & Area ($\mu$m$^2$) & Crit.\ path & $F_{\max}$ \\ \midrule
-stock core & 163,563 & 1.931 ns & 518 MHz \\
-+ Xqnn & 183,956 & 2.333 ns & 429 MHz \\
-$\Delta$ & \textbf{+12.5\%} & +20.8\% & $-$17.2\% \\ \bottomrule
+Config & Software & New instructions & RTL cycles \\ \midrule
+B0 & naive scalar code & -- & 176.1 M \\
+\textbf{B1} & optimized, all layers & -- & \textbf{59.1 M} \\
+\textbf{X1} & same as B1 & \insn{xqmac8} + \insn{xqrequant} & \textbf{15.9 M} \\
+\textbf{X2} & same as X1, weights repacked & + \insn{xqld8pi} & Spike only \\ \bottomrule
 \end{tabular}
 
 \vspace{8pt}
+\raggedright\footnotesize
+\textbf{B1 $\neq$ B1 (midterm):} midterm B1 only removed depthwise branches; final B1 optimizes every layer (register reuse, several outputs per loop, fused requantize).
+\end{frame}
+
+
+
+
+% ---- 1 min 10 s
+\begin{frame}{4. Result: cycles on RTL (Verilator) and verification}
+\begin{columns}[T]
+\column{.53\textwidth}
+\includegraphics[width=\textwidth]{cycles_slides.pdf}\\[2pt]
+\scriptsize X2 has no bar: it is not built in RTL, so it has no cycle count.
+\column{.45\textwidth}
+\small
 \begin{itemize}\setlength\itemsep{3pt}
-\item Time-adjusted speedup over B2: $3.72\times\,(1.931/2.333) = \textbf{3.07}\times$
-\item Speedup per area: \textbf{3.30} (cycles), \textbf{2.73} (time)
-\item Critical path now has a 5-deep full-adder chain (multiplier tree) $\Rightarrow$ 2-cycle \insn{xqrequant} / pipelined MAC is the fix (not implemented)
+\item X1 vs.\ B0: \textbf{11.07$\times$}; software alone (B1): 2.98$\times$
+\item X1 vs.\ B1 (same software): \textbf{3.72$\times$} = the ISA gain
+\item Per stage, B1 $\to$ X1: expand 4.6$\times$, depthwise 2.7$\times$, project 4.9$\times$
+\item Depthwise: \textbf{50.49 M $\to$ 4.24 M} cycles (B0 $\to$ X1)
 \end{itemize}
-\begin{alertblock}{Caveat}
-Bus-based synthesis frame (caches off), not the on-chip IROM/DTIM of the Verilator runs. First attempt with IROM/DTIM was optimized away by the tool. All runs miss 1 GHz; relative numbers only. The course reference core (with caches) gives +0.27\% area and +20.9\% delay, so the timing cost is stable.
+\begin{block}{Verification}
+\footnotesize
+Every configuration: output \textbf{bit-exact} vs.\ the golden output.\\
+RTL test of the instructions: \textbf{14,575} directed + random checks pass.\\
+Deliberate bugs: \textbf{4/4} in RTL and \textbf{12/12} in kernels are caught.
+\end{block}
+\end{columns}
+\end{frame}
+
+% ---- 45 s
+\begin{frame}{5. Microarchitecture}
+\centering
+\includegraphics[width=.92\textwidth]{pipeline_slides.pdf}\\[4pt]
+\small Orange = added. Both new instructions take \textbf{one cycle}, next to the ALU.
+
+\vspace{8pt}
+\begin{block}{Why a third read port?}
+\small\raggedright
+\insn{xqmac8} computes \texttt{rd $\leftarrow$ rd + dot8(rs1, rs2)}: it reads \textbf{3} registers (activations, weights, old sum).
+The register file had only 2 read ports, so one was added.
+\end{block}
+\end{frame}
+
+% ---- 40 s
+\begin{frame}{6. Cost: area and clock speed}
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{lrrr}
+\toprule
+rv64imc core & Area ($\mu$m$^2$) & Critical path & $F_{\max}$ \\ \midrule
+stock core & 163,563 & 1.931 ns & 518 MHz \\
++ new instructions & 183,956 & 2.333 ns & 429 MHz \\
+change & \textbf{+12.5\%} & +20.8\% & \textbf{$-$17\%} \\ \bottomrule
+\end{tabular}
+
+\vspace{12pt}
+\raggedright
+\begin{itemize}\setlength\itemsep{6pt}
+\item \textbf{Area +12.5\%:} almost all new arithmetic logic (only +65 flip-flops)
+\item \textbf{Clock $-$17\%:} the new one-cycle multiply is now the critical path (+20.8\% longer)
+\item \textbf{Result:} 3.72$\times$ fewer cycles on a 17\% slower clock $\Rightarrow$ \textbf{3.07$\times$ faster} in real time
+\end{itemize}
+\vspace{8pt}
+\footnotesize\color{gray} Both cores synthesized the same way (Synopsys DC, SAED32, no caches), so they are compared relatively.
+\end{frame}
+
+% ---- 30 s
+\begin{frame}{7. X2: one more instruction, \insn{xqld8pi}}
+\begin{columns}[T]
+\column{.48\textwidth}
+\begin{block}{What it does}
+\texttt{rd  $\leftarrow$ mem64[rs1]}\\
+\texttt{rs1 $\leftarrow$ rs1 + 8}\\[4pt]
+= \texttt{ld} + \texttt{addi} in one instruction
+\end{block}
+\column{.48\textwidth}
+\begin{block}{Result (Spike, 1$\times$1 layer)}
+\textbf{$-$12.0\%} instructions, with the weights repacked\\[4pt]
+\footnotesize (without repacking: +1.6\%, worse)
+\end{block}
+\end{columns}
+\vspace{10pt}
+\begin{alertblock}{Not built in RTL}
+It writes \textbf{2} registers, but the core can write only \textbf{1} per cycle.
 \end{alertblock}
 \end{frame}
 
-% ---- 1 min
-\begin{frame}{6. Xqld8pi experiment (ISA level only)}
-\begin{itemize}\setlength\itemsep{5pt}
-\item Using \insn{xqld8pi} for pointer walking in the 1$\times$1 kernel: \textbf{+1.6\% worse} (extra pointer copies)
-\item Re-packing weights offline so loads become sequential: \textbf{$-$12.0\%} kernel instructions (mode 3)
-\item Gain is real but needs a 2nd write port $\Rightarrow$ decided \textbf{not} to build it; reported as future work
+% ---- 15 s
+\begin{frame}{8. Conclusion}
+\begin{itemize}\setlength\itemsep{8pt}
+\item \textbf{11.07$\times$} fewer cycles than naive B0 (full block, RTL)
+\item \textbf{3.72$\times$} over the same optimized software (B1), for \textbf{+12.5\%} area
+\item Clock 17\% slower $\Rightarrow$ \textbf{3.07$\times$} faster in real time
+\item \textbf{Next:} a 2-cycle (pipelined) MAC / requantize to win back the clock
 \end{itemize}
-\vspace{6pt}
-\textbf{Validation:} Spike + RTL cross-check; pristine CV-Wally equals stock cycles; 4/4 RTL and 9/9 kernel deliberate mutations caught.
-\end{frame}
-
-% ---- 1 min
-\begin{frame}{7. Conclusion}
-\begin{itemize}\setlength\itemsep{6pt}
-\item \textbf{11.07$\times$} fewer cycles than naive; \textbf{3.72$\times$} over optimized scalar, for \textbf{+12.5\%} area
-\item Timing is the real price (\textbf{$-$17\%} $F_{\max}$) $\Rightarrow$ net 3.07$\times$ in wall-clock, 2.73$\times$ per area
-\item Co-design matters: ISA gain only materializes with matching kernel restructuring
-\item \textbf{Next:} 2-cycle \insn{xqrequant} / pipelined MAC; hardware loops; per-module area breakdown
-\end{itemize}
-\vfill\centering{\Large Thank you --- Questions?}
 \end{frame}
 \end{document}

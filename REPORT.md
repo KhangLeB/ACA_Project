@@ -1,16 +1,23 @@
 # Quantized Neural-Network Acceleration on RV64IMC: Xqmac8 and Xqrequant
 
-**Course:** Advanced Computer Architecture — Final Report (Phase 6)
+**Term Project — Final Report (Phase 6)**
 **Scope:** ISA design (Spike), CV-Wally RTL implementation, software optimization, quantitative evaluation.
 **Status note:** all planned phases are done, including Phase 6b (Design Compiler area/Fmax on the course
 workstation) and Phase 6c (the extra architectural extension, "X2" = `Xqld8pi`: a negative first attempt, then a
 positive ISA-level result with repacked weights; evaluated on Spike only, not implemented in the RTL).
 **Verification status (re-run 2026-12-17):** every Spike and CV-Wally RTL number below was regenerated from
-scratch with the scripts in `scripts/` and matched `results/*.csv` exactly (all five block3 variants byte-exact
+scratch with the scripts in `scripts/` and matched `results/*.csv` exactly (all block3 variants byte-exact
 vs. the golden output). The Design Compiler numbers in §6.3 were measured by the team on the course workstation
 (ws24, Synopsys DC X-2025.06, SAED32 RVT; commands in README "Workstation synthesis"); that flow cannot run on the
 local Windows/WSL machine, so it was not repeated in this audit and the numbers are kept as measured
 (see EXPERIMENTS.md 2026-12-17).
+
+**Configuration names (as required by the project spec).** B0 = baseline RV64IMC (naive scalar kernels);
+B1 = software-optimized RV64IMC; X1 = B1's software + `xqmac8` + `xqrequant`; X1⁻ = X1 without `xqrequant`
+(incremental step); X2 = X1 + `xqld8pi` (Spike only). "Midterm split" and "midterm Xq" are the midterm kernels
+(depthwise border split; plain kernels with the instructions), kept only for kernel-level rows. In the scripts and
+CSV files the same configurations are labelled: B1 = `B2`, X1 = `X1o`, X1⁻ = `X1m`, midterm split = `B1`,
+midterm Xq = `X1`.
 
 ## 1. Workload and Quantization
 
@@ -58,7 +65,9 @@ activations into a contiguous buffer once and reuses it across all output channe
 packed 64-bit loads.
 
 **`Xqrequant`** (custom-0, `funct3=111`, `funct7=1`): fuses accumulate→multiply→round→shift→zero-point→
-saturate into one instruction. `rs1[31:0]` is the int32 accumulator; `rs2` packs `q_fixed[31:0]`,
+saturate into one instruction. Purpose: after the multiply-accumulates every output holds an int32 accumulator,
+and the next layer needs INT8; in scalar code this conversion costs 19.2 instructions and 27.2 cycles per output
+element on the RTL (Section 6.2), with `xqrequant` 11.2 and 13.2. `rs1[31:0]` is the int32 accumulator; `rs2` packs `q_fixed[31:0]`,
 `shift[39:32]`, `zero_point[47:40]`, `relu[48]`. Supported range `31-shift ∈ [1,62]` (all block3 channels
 use 35–42). Both instructions are specified first as plain C functions (`src/kernels/xqmac.h`), then as a
 real Spike ROCC-style extension (`src/spike_ext/xqnn.cc`), then as CV-Wally RTL (below) — each level
@@ -68,9 +77,13 @@ checked bit-exact against the previous one.
 
 Implemented in the 5-stage in-order Wally core (`rtl/src/ieu/xqnn.sv`, plus edits to `controller.sv`,
 `datapath.sv`, `ieu.sv`, `regfile.sv`, `cvw.sv`), gated by a config flag `XQNN_SUPPORTED` (0 = stock core,
-cycle-identical to baseline). Both instructions execute combinationally in the Execute stage. The
-read-modify-write accumulator needs a **third register-file read port** (`a4 = rd`), which is the main
-hardware cost of this design versus a dedicated accumulator register; it gets its own forwarding mux
+cycle-identical to baseline). Both instructions execute combinationally in the Execute stage. A
+standard R-type instruction reads two registers, so the register file has two read ports; `xqmac8` reads three
+(`rs1` = 8 activations, `rs2` = 8 weights, and the old `rd` = the running sum it adds to). The read-modify-write
+accumulator therefore needs a **third register-file read port** (`a4 = rd`), which is the main hardware cost of
+this design versus a dedicated accumulator register (no third port, but new architectural state, extra
+instructions to clear/move it and a kernel rewrite) or a second-cycle read of `rd` (a stall on every `xqmac8`);
+`xqrequant` reads only two registers. The third port gets its own forwarding mux
 (`ForwardCE`, from M/W) and its own load-use stall check (`MatchDE` also compares `RdD` against a decoded
 `xqmac8`'s accumulator). Base commit: `openhwgroup/cvw` `c78e9d24a5eb6e825d63a83e1f2e94560d632db1`.
 
@@ -81,22 +94,22 @@ The complete 56×56 block3 reproduces the Python golden output byte-for-byte for
 
 **Confirmed risk (Phase 6b synthesis, Section 6.3):** the `xqrequant` path (32×32 multiply + 64-bit add +
 shift + clamp) and the `xqmac8` path (8 multipliers + adder tree) both live in the single-cycle Execute
-stage, and synthesis confirms they do limit the clock — the critical path is 20.8% longer than the stock
-core. The documented fallback, not implemented here, is a two-cycle `xqrequant` reusing the existing MDU
+stage. Synthesis is consistent with this: the critical path is 20.8% longer than the stock core and contains a
+multiplier-tree full-adder chain, although the retimed register names do not identify which instruction it belongs to. The documented fallback, not implemented here, is a two-cycle `xqrequant` reusing the existing MDU
 stall mechanism.
 
 ## 5. Software Optimization and Fair Comparison
 
-The midterm kernels (B1: depthwise interior/border split, no new instruction; X1: + Xqmac8/Xqrequant) only
-gave only 1.06× (B1) and 2.52× (X1) over the scalar baseline B0 on the complete block (RTL cycles; B1's 1.21× is the
-instruction reduction of the depthwise kernel alone on Spike), because B1 only removed branches and left the inner loops
+The midterm kernels (midterm split: depthwise interior/border split, no new instruction; midterm Xq: + Xqmac8/Xqrequant) only
+gave only 1.06× (split) and 2.52× (Xq) over the scalar baseline B0 on the complete block (RTL cycles; the split's 1.21× is the
+instruction reduction of the depthwise kernel alone on Spike), because the split only removed branches and left the inner loops
 naive. To isolate the ISA's real contribution, the same optimization techniques (register-resident
-windows, loop unrolling, kernel fusion, activation gathering) were applied to **both** the scalar code (B2)
-and the Xqnn code (X1o), so the instruction extension is measured against an equally optimized baseline:
+windows, loop unrolling, kernel fusion, activation gathering) were applied to **both** the scalar code (B1)
+and the Xqnn code (X1), so the instruction extension is measured against an equally optimized baseline:
 - `depthwise_conv3x3_int_b2` / `..._xq`: zero-point folded into the padding value (so out-of-bounds taps
   read as the zero-point for free, no per-tap branch), 3× pixel unroll; the Xqmac8 version computes one
   kernel row per `xqmac8` (3 taps in lanes 0–2, zero-padded lanes 3–7), built from byte shifts of 8-byte
-  aligned rows (needs `w_dim % 8 == 0`, else it falls back to the B2 kernel).
+  aligned rows (needs `w_dim % 8 == 0`, else it falls back to the B1 kernel).
 - `conv1x1_int_requant` / `conv1x1_xqmac_requant`: the whole 1×1 layer (conv + bias + requantize) fused
   into one pass with no intermediate int32 buffer; 4 output channels × 2 pixels per inner iteration;
   `xqmac8_64` keeps the 64-bit accumulator between instructions (no `sext.w`); early volatile loads remove
@@ -110,12 +123,12 @@ and the Xqnn code (X1o), so the instruction extension is measured against an equ
 
 | Kernel | B0 | Optimized | Reduction |
 |---|---:|---:|---:|
-| conv1×1 (GEMM), incl. 49,358-instr harness fill | 966,809 | X1 231,072 | **4.18×** |
-| conv1×1 (GEMM), kernel-only | 917,451 | X1 181,714 | **5.05×** |
-| requantize | 84,096 | X1 51,825 | **1.62×** |
-| depthwise 3×3, incl. harness fill | 838,092 | B1 692,370 | **1.21×** (software only) |
-| depthwise 3×3 (kernel-only) | B1 643,012 | B2 174,045 → Xqmac8 66,928 | 3.69× then 2.60× |
-| fused 1×1 layer (kernel-only) | B2 445,787 | X1o 105,952 | **4.21×** |
+| conv1×1 (GEMM), incl. 49,358-instr harness fill | 966,809 | midterm Xq 231,072 | **4.18×** |
+| conv1×1 (GEMM), kernel-only | 917,451 | midterm Xq 181,714 | **5.05×** |
+| requantize | 84,096 | midterm Xq 51,825 | **1.62×** |
+| depthwise 3×3, incl. harness fill | 838,092 | midterm split 692,370 | **1.21×** (software only) |
+| depthwise 3×3 (kernel-only) | midterm split 643,012 | B1 174,045 → X1 66,928 | 3.69× then 2.60× |
+| fused 1×1 layer (kernel-only) | B1 445,787 | X1 105,952 | **4.21×** |
 | residual add (kernel-only) | 56,473 | 30,400 | **1.86×** |
 
 *Kernel-only = net count minus the 49,358-instruction data-fill of the test harness, which every row that uses
@@ -128,15 +141,15 @@ for the 1×1 layers, 41,472 for depthwise):
 
 | Kernel | MAC / instr | load+store / MAC | custom instr (share of kernel instr) |
 |---|---:|---:|---:|
-| conv1×1 B0 → X1 | 0.121 → 0.609 | 2.04 → 0.376 | 13,824 `xqmac8` (7.6%) |
-| fused 1×1 B2 → X1o | 0.248 → 1.044 | 1.00 → 0.406 | 18,432 (17.4%) |
-| depthwise B1 → B2 → Xqmac8 | 0.064 → 0.238 → 0.620 | 2.38 → 1.19 → 0.291 | 13,824 (20.7%) |
+| conv1×1 B0 → midterm Xq | 0.121 → 0.609 | 2.04 → 0.376 | 13,824 `xqmac8` (7.6%) |
+| fused 1×1 B1 → X1 | 0.248 → 1.044 | 1.00 → 0.406 | 18,432 (17.4%) |
+| depthwise split → B1 → X1 | 0.064 → 0.238 → 0.620 | 2.38 → 1.19 → 0.291 | 13,824 (20.7%) |
 
-**Code size** (function `.text` bytes in the X1o ELF, `nm -S`): `conv1x1_int` 176 → `conv1x1_xqmac` 440;
-fused 1×1 layer `conv1x1_int_requant` (B2, unrolled 4 channels × 2 pixels) 6,112 → `conv1x1_xqmac_requant`
+**Code size** (function `.text` bytes in the X1 ELF, `nm -S`): `conv1x1_int` 176 → `conv1x1_xqmac` 440;
+fused 1×1 layer `conv1x1_int_requant` (B1, unrolled 4 channels × 2 pixels) 6,112 → `conv1x1_xqmac_requant`
 2,188; `depthwise_conv3x3_int_b2` 1,060 → `depthwise_conv3x3_xq` 1,134; `requantize_per_channel` 224 →
 `..._xq` 158; `bias_requantize_per_channel` 298 → `..._xq` 288. The whole-program `.text` of the complete block3
-ELF is 19,382 B (B0/B1, all kernels linked), 19,076 B (B2), 15,154 B (X1), 14,848 B (X1o); `.rodata`
+ELF is 19,382 B (B0, all kernels linked), 19,076 B (B1), 15,154 B (midterm Xq), 14,848 B (X1); `.rodata`
 (weights) is 156,800 B in every variant. The packed instructions shrink the code, except the unfused
 `conv1x1_xqmac` which pays for its activation-gather buffer logic.
 
@@ -145,21 +158,21 @@ ELF is 19,382 B (B0/B1, all kernels linked), 19,076 B (B2), 15,154 B (X1), 14,84
 | Variant | Cycles | Instructions | CPI | Speedup vs B0 |
 |---|---:|---:|---:|---:|
 | B0 (scalar) | 176,082,316 | 142,846,308 | 1.233 | 1.00× |
-| B1 (+ software depthwise split) | 166,860,704 | 130,912,170 | 1.275 | 1.06× |
-| B2 (optimized scalar software) | 59,093,939 | 50,870,617 | 1.162 | 2.98× |
-| X1 (Xqmac8/Xqrequant + B1 depthwise, midterm) | 69,839,352 | 53,843,942 | 1.297 | 2.52× |
-| X1m (Xqmac8 only + optimized software, scalar requantize) | 23,048,596 | 18,730,835 | 1.231 | 7.64× |
-| X1o (Xqmac8/Xqrequant + optimized software) | 15,903,974 | 13,971,880 | 1.138 | **11.07×** |
+| midterm split (B0 + depthwise split) | 166,860,704 | 130,912,170 | 1.275 | 1.06× |
+| B1 (optimized scalar software) | 59,093,939 | 50,870,617 | 1.162 | 2.98× |
+| midterm Xq (Xqmac8/Xqrequant, plain kernels) | 69,839,352 | 53,843,942 | 1.297 | 2.52× |
+| X1⁻ (Xqmac8 only + optimized software, scalar requantize) | 23,048,596 | 18,730,835 | 1.231 | 7.64× |
+| X1 (Xqmac8/Xqrequant + optimized software) | 15,903,974 | 13,971,880 | 1.138 | **11.07×** |
 
-**The honest ISA gain is X1o vs. B2 = 3.72× in cycles** (expand 4.60×, project 4.89×, depthwise 2.66×,
-residual 1.00× — same scalar code on both sides). The midterm X1 is in fact *slower* than the optimized
-scalar B2 (0.85×), showing that most of X1's apparent gain over B0 came from the software restructuring,
-not the instructions; B2 vs. B1 alone is 2.82×.
+**The honest ISA gain is X1 vs. B1 = 3.72× in cycles** (expand 4.60×, project 4.89×, depthwise 2.66×,
+residual 1.00× — same scalar code on both sides). The midterm Xq kernels are in fact *slower* than the optimized
+scalar B1 (0.85×), showing that most of their apparent gain over B0 came from the software restructuring,
+not the instructions; B1 vs. the midterm split alone is 2.82×.
 
-**Incremental evaluation (Xqmac8 first, then Xqrequant).** X1m is X1o without the `xqrequant` instruction (same optimized
+**Incremental evaluation (Xqmac8 first, then Xqrequant).** X1⁻ is X1 without the `xqrequant` instruction (same optimized
 software, requantization in scalar code; build flags `-DBLOCK3_X1M -DXQ_MACONLY`, kernel `-DXQ_MACONLY`):
 
-| Layer (cycles ×10⁶) | B2 | + Xqmac8 (X1m) | + Xqrequant (X1o) | B2 / X1m | X1m / X1o |
+| Layer (cycles ×10⁶) | B1 | + Xqmac8 (X1⁻) | + Xqrequant (X1) | B1 / X1⁻ | X1⁻ / X1 |
 |---|---:|---:|---:|---:|---:|
 | expand 1×1 | 25.02 | 8.75 | 5.44 | 2.86× | 1.61× |
 | depthwise (+ bias/requant) | 11.27 | 6.97 | 4.24 | 1.62× | 1.64× |
@@ -167,18 +180,18 @@ software, requantization in scalar code; build flags `-DBLOCK3_X1M -DXQ_MACONLY`
 | residual | 1.96 | 1.96 | 1.96 | 1.00× | 1.00× |
 | **total** | **59.09** | **23.05** | **15.90** | **2.56×** | **1.45×** |
 
-`xqmac8` alone gives 2.56× over B2, `xqrequant` adds 1.45× (2.56 × 1.45 = 3.72). Of the 43.19 M cycles saved vs. B2, 83.5%
+`xqmac8` alone gives 2.56× over B1, `xqrequant` adds 1.45× (2.56 × 1.45 = 3.72). Of the 43.19 M cycles saved vs. B1, 83.5%
 come from `xqmac8` and 16.5% from `xqrequant` in this order of introduction. Kernel level (Spike, fused 1×1, kernel-only):
-445,787 (B2) → 158,024 (X1m, 2.82×) → 105,952 (X1o, a further 1.49×). X1m CPI 1.231, 0.558 MAC/cycle.
+445,787 (B1) → 158,024 (X1⁻, 2.82×) → 105,952 (X1, a further 1.49×). X1⁻ CPI 1.231, 0.558 MAC/cycle.
 
 **Requantization cost per output element** (RTL, 8×8 kernel, 4,608 outputs, from `results/phase6_rtl_cycles.csv`):
 
 | Kernel | Instructions / element | Cycles / element |
 |---|---:|---:|
 | requantize, scalar (B0) | 19.2 | 27.2 |
-| requantize, `xqrequant` (X1) | 11.2 | 13.2 |
-| bias + requantize fused, scalar (B2) | 13.3 | 18.3 |
-| bias + requantize fused, `xqrequant` (X1o) | 5.8 | 6.9 |
+| requantize, `xqrequant` (midterm Xq) | 11.2 | 13.2 |
+| bias + requantize fused, scalar (B1) | 13.3 | 18.3 |
+| bias + requantize fused, `xqrequant` (X1) | 5.8 | 6.9 |
 
 Note: for the plain requantize kernel the Spike count (84,096 → 51,825, 1.62×) is 4.8% lower than the RTL `minstret`
 (88,331 → 51,453, 1.72×); the harnesses fill the accumulator buffer differently and the saturation branches are data dependent,
@@ -218,7 +231,7 @@ consistent with the single-cycle `xqmac8`/`xqrequant` datapath becoming critical
 start/end points are retimed registers (`clk_r_REG…`), so the report does not prove which instruction. The straightforward
 fix (not implemented) is the two-cycle `xqrequant` fallback, or pipelining the MAC tree.
 
-**Effective speedup and cost.** Cycle speedup X1o vs. B2 = 59,093,939 / 15,903,974 = 3.716×. Time-adjusted:
+**Effective speedup and cost.** Cycle speedup X1 vs. B1 = 59,093,939 / 15,903,974 = 3.716×. Time-adjusted:
 3.716 × 1.931079 / 2.333359 = **3.075×**. Speedup per area (area ratio 1.1247): **3.30×** in cycles, **2.73×** in time. Against the
 naive B0 baseline the end-to-end gain is 11.07 × 0.8276 = **9.16×** in time.
 
@@ -234,17 +247,17 @@ naive B0 baseline the end-to-end gain is 11.07 × 0.8276 = **9.16×** in time.
 - A run of 2026-12-17 21:58 (reference core re-run) was killed by an SSH disconnect during retiming and is not used;
   two earlier directories (2026-12-02, 2026-12-16 20:16) have empty reports.
 
-### 6.4 Where the cycles go after optimization (X1o, 15.90M total)
+### 6.4 Where the cycles go after optimization (X1, 15.90M total)
 
 Expand 34.2%, depthwise 26.7%, project 26.8%, residual add 12.3%. 1.93M cycles (12.1%) are lost beyond one
 cycle per instruction: 11,955 load-use stalls, 357,650 store→load stalls, the remainder (~1.56M) inferred
-to be taken-branch flushes (no branch predictor in this core configuration). B2 still carries ~2M cycles of
+to be taken-branch flushes (no branch predictor in this core configuration). B1 still carries ~2M cycles of
 load-use stalls in its two 1×1 layers that were not tuned further, so the 3.72× figure is conservative
 rather than an upper bound.
 
 ## 7. Discussion: What Is the Next Bottleneck?
 
-After X1o, the 1×1 layers (expand + project) are 61% of the remaining cycles. Their inner loop still pays
+After X1, the 1×1 layers (expand + project) are 61% of the remaining cycles. Their inner loop still pays
 per-pixel address generation for the activation gather, and the `xqrequant` write is immediately followed
 by a dependent load in the next iteration (the store→load stalls above). Depthwise is now a secondary
 bottleneck (26.7%) even with a dedicated `xqmac8` mapping, because 5 of its 8 lanes are wasted on a 3-tap
@@ -255,14 +268,15 @@ only). Remaining candidates are a dedicated 9-tap depthwise instruction or a har
 ## 8. Status and Remaining Work
 
 - **Done:** Spike ISA + extension, CV-Wally RTL for Xqmac8/Xqrequant, full verification (Spike and RTL),
-  optimized scalar (B2) and Xqnn (X1o) kernels, complete cycle-accurate measurement of block3 56×56 for
-  all five variants, reproducible scripts (`scripts/rtl_run_all.sh`, `scripts/measure_phase4.sh`).
+  optimized scalar (B1) and Xqnn (X1) kernels, complete cycle-accurate measurement of block3 56×56 for
+  all variants, reproducible scripts (`scripts/rtl_run_all.sh`, `scripts/measure_phase4.sh`).
 - **Done — Phase 6b (synthesis):** area and critical path for both the stock core and the Xqnn core,
   via Synopsys Design Compiler on the course workstation (Section 6.3), on the evaluated rv64imc core: +12.5% area,
   +20.8% critical path, Fmax 518 → 429 MHz. Effective time speedup after accounting for Fmax: 3.07× (vs. 3.72× in
   cycles alone), 2.73× per unit area.
 - **Tried — Phase 6c, X2 (post-increment load), experiment A, measured and rejected:** a third instruction, `Xqld8pi`
-  (`rd = mem64[rs1]; rs1 += 8`, custom-0 `funct7=2`), was designed, implemented as a real Spike
+  (`rd = mem64[rs1]; rs1 += 8`, custom-0 `funct7=2`: a packed 8-byte load and its pointer increment, `ld` + `addi`, in
+  one instruction; it writes two registers, so an RTL version needs a second register-file write port), was designed, implemented as a real Spike
   instruction (`src/spike_ext/xqnn.cc`), given a software model, verified directed/random bit-exact
   (`src/xqmac_test/main.c`), and substituted into the conv1x1 gather loop in place of the manual
   address+load pattern, exactly as proposed in Section 7. **Measured result (re-run 2026-12-17): it made
@@ -277,7 +291,7 @@ only). Remaining candidates are a dedicated 9-tap depthwise instruction or a har
   the loop. The original explanation "register pressure forces spills" is therefore only partly supported: the
   store increase is just 255, so spill traffic is small, and the dominant cost is the extra pointer setup
   relative to a loop that is only 3 chunks long (`c_in = 24`). The change was kept out of the shipped kernel
-  (the shipped X1o kernel is the 155,310 baseline); the instruction itself stays implemented and tested in
+  (the shipped X1 kernel is the 155,310 baseline); the instruction itself stays implemented and tested in
   Spike (not in the RTL) as a negative result. **This is the kind of finding the project asks for explicitly** (measure, don't
   assume): a plausible-looking ISA extension can lose to loop-setup overhead and compiler register allocation, and the
   fix is not obvious without further investigation (e.g. applying it only where fewer registers are
@@ -288,9 +302,9 @@ only). Remaining candidates are a dedicated 9-tap depthwise instruction or a har
   group stored chunk by chunk, `conv1x1_pack_w4`) lets a single pointer stream a group's weights. On the 8×8 fused
   1×1 layer (kernel + per-layer prep, repack excluded because it is offline; Spike instruction counts):
 
-  | Variant | Instructions | vs shipped X1o | vs packed plain loads |
+  | Variant | Instructions | vs shipped X1 | vs packed plain loads |
   |---|---:|---:|---:|
-  | X1o as shipped | 105,952 | 1.00× | — |
+  | X1 as shipped | 105,952 | 1.00× | — |
   | packed weights, plain loads | 101,504 | −4.2% | 1.00× |
   | packed + `Xqld8pi` on activations and weights | 96,897 | −8.5% | −4.5% |
   | packed + `Xqld8pi` on the weight stream only | **93,186** | **−12.0%** | **−8.2%** |
@@ -309,7 +323,7 @@ only). Remaining candidates are a dedicated 9-tap depthwise instruction or a har
 Re-run on 2026-12-17 from a clean state (all `.elf`, logs and CSVs regenerated): `build_and_run_smoke/block3/
 xqmac/xqmac_insn/kernel_test` all exit 0; `measure_phase4.sh` and `rtl_run_all.sh` reproduce
 `results/phase4_instruction_mix.csv` and `results/phase6_rtl_cycles.csv` row for row (40 rows; RTL test 14,575
-checks = 0x38ef PASS; block3 golden match for B0/B1/B2/X1/X1o). Two defects were found and fixed during the
+checks = 0x38ef PASS; block3 golden match for every variant). Two defects were found and fixed during the
 re-run: (1) `rtl_run_all.sh` had been broken since the X2 work, because `src/xqmac_test/main.c` executes
 `Xqld8pi`, which the RTL does not implement (the core trapped at PC 0 and the script aborted); the RTL build of
 that test now passes `-DXQNN_NO_LD8PI`. (2) The collector would silently reuse stale `*.log` files from an
@@ -318,7 +332,7 @@ before it starts (`--quick` keeps the old block3 logs).
 
 All scripts referenced above are in `scripts/`; `scripts/rtl_run_all.sh` builds both RTL configs
 (`rv64imc`, `rv64imc_xq`), runs the Xqnn RTL unit test, the kernel-equivalence tests, the 8×8 kernel
-benchmarks and the full block3 for B0/B1/B2/X1/X1o with a golden comparison, and writes
+benchmarks and the full block3 for every variant with a golden comparison, and writes
 `results/phase6_rtl_cycles.csv`. `scripts/measure_phase4.sh` reproduces the Spike instruction-mix table in
 `results/phase4_instruction_mix.csv`. See `README.md` for the full command list and `EXPERIMENTS.md` for
 the complete dated experiment log.

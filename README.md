@@ -9,6 +9,21 @@ instruction count / mix). **Final scope:** CV-Wally RTL implementation (Phase 6)
 speedup from the RTL (done, below), area and critical path from Synopsys DC on the course workstation
 (done, below), plus one architecture extension (`Xqld8pi`: negative as first tried, positive at ISA level with repacked weights; Spike only, no RTL).
 
+## Configuration names
+
+The final report and slides use the configuration names of the project spec. The scripts, CSV files and the
+older log entries (EXPERIMENTS.md, midterm material) keep the labels they were produced with:
+
+| Report / slides | Meaning | Label in scripts and CSV |
+|---|---|---|
+| B0 | Baseline RV64IMC, naive scalar kernels | `B0` |
+| B1 | Software-optimized RV64IMC (fused 1×1 layer, unrolled depthwise, fused bias+requantize) | `B2` |
+| X1 | B1's software + `xqmac8` + `xqrequant` | `X1o` |
+| X1⁻ | X1 without `xqrequant` (incremental step) | `X1m` |
+| X2 | X1 + `xqld8pi` (Spike only, no RTL) | `X2` |
+| midterm split | B0 + depthwise border split (midterm) | `B1` |
+| midterm Xq | plain midterm kernels with the instructions | `X1` |
+
 ## Status
 
 - [x] Toolchain setup — RV64IMC GCC (xPack prebuilt) + Spike (built from source) verified end-to-end
@@ -34,10 +49,10 @@ speedup from the RTL (done, below), area and critical path from Synopsys DC on t
       RTL test, complete 56×56 block3 bit-exact vs the golden output for B0/B1/X1, cycle counts and
       stall counters (`scripts/rtl_run_all.sh`, `results/phase6_rtl_cycles.csv`, EXPERIMENTS.md
       2026-12-01). Complete block: **2.52×** fewer cycles than B0 (conv1x1 4.67×, requantize 2.06×).
-- [x] Phase 6a+ — software-optimized kernels (B2 = scalar, X1o = with Xqmac8/Xqrequant): fused 1×1 layers, fused
+- [x] Phase 6a+ — software-optimized kernels (B1 = scalar, X1 = with Xqmac8/Xqrequant; CSV labels `B2`/`X1o`): fused 1×1 layers, fused
       bias+requantize, register-resident depthwise, residual add, and an Xqmac8 depthwise kernel; bit-identical to the
-      reference (Spike test + golden block3 on RTL). Complete block: B2 is **2.98×** and X1o **11.07×** faster than B0;
-      the instruction extension alone is **3.72×** over the optimized scalar code (X1o vs B2). Design notes in
+      reference (Spike test + golden block3 on RTL). Complete block: B1 is **2.98×** and X1 **11.07×** faster than B0;
+      the instruction extension alone is **3.72×** over the optimized scalar code (X1 vs B1). Design notes in
       DESIGN.md, numbers in EXPERIMENTS.md (2026-12-01, steps 2 and 3).
 - [x] Phase 6b — area / critical path of the Xqnn core vs. the stock core with Synopsys DC on the
       course workstation, evaluated rv64imc core: **+12.5% area, +20.8% critical path** (Fmax 518 → 429 MHz) — see results below.
@@ -46,11 +61,12 @@ speedup from the RTL (done, below), area and critical path from Synopsys DC on t
       (`src/xqmac_test/main.c`). **Experiment A (negative)**: dropping it into the conv1x1 inner loop made
       the kernel +1.6% slower (extra pointer setup). **Experiment B (positive, Spike only)**: with weights repacked offline
       per 4-channel group (`conv1x1_pack_w4`), the weight-stream variant needs 93,186 instructions vs 105,952 for the
-      shipped X1o kernel (−12.0%; −8.2% attributable to the instruction, the rest to repacking). Instruction counts
+      shipped X1 kernel (−12.0%; −8.2% attributable to the instruction, the rest to repacking). Instruction counts
       only: **not implemented in the RTL** (needs a second register-file write port; area/Fmax cost unmeasured), so the
       cycle and hardware-cost evaluation is explicitly left as future work — see DESIGN.md "X2: Xqld8pi",
       EXPERIMENTS.md 2026-12-15 and 2026-12-17 (late), REPORT.md Section 8.
-- [x] Final report — `REPORT.md` (full draft) + `report/main.tex` (IEEEtran conference, 6 pages, `report/main.pdf`). Still to do: author names, round-2 synthesis table, slides.
+- [x] Final report — `report/main.pdf` (IEEEtran conference, 7 pages, source `report/main.tex`) and its long form `REPORT.md`;
+      slides `slides/final_slides.pdf` (beamer) and `slides/final_slides.pptx` with speaker notes; script `slides/presenter_script_final.md`.
 - [x] Full re-run on 2026-12-17: Spike + RTL numbers reproduced exactly (see REPORT.md §9); the Design Compiler
       numbers were measured on the course workstation (ws24) and are kept as measured.
 
@@ -145,9 +161,9 @@ Improved kernels on Spike (8×8, kernel-only = net − 49,358, same data layout 
 
 | Kernel | Old | Improved | Reduction |
 |---|---:|---:|---:|
-| depthwise 72ch 3×3 (B1 → B2 scalar) | 643,012 | 174,045 | 3.69× |
-| depthwise with Xqmac8 (B2 → `depthwise_conv3x3_xq`) | 174,045 | 66,928 | 2.60× |
-| 1×1 layer fused with bias+requantize (B2 → X1o) | 445,787 | 105,952 | 4.21× |
+| depthwise 72ch 3×3 (midterm split → B1 scalar) | 643,012 | 174,045 | 3.69× |
+| depthwise with Xqmac8 (B1 → X1, `depthwise_conv3x3_xq`) | 174,045 | 66,928 | 2.60× |
+| 1×1 layer fused with bias+requantize (B1 → X1) | 445,787 | 105,952 | 4.21× |
 | residual add, 1,536 elements (reference loop → `residual_add_requant`) | 56,473 | 30,400 | 1.86× |
 
 These kernel-only counts agree with the RTL `minstret` of the same kernels (e.g. 105,952 vs 105,967).
@@ -155,66 +171,27 @@ These kernel-only counts agree with the RTL `minstret` of the same kernels (e.g.
 ## Results summary, CV-Wally RTL (from `results/phase6_rtl_cycles.csv`)
 
 Cycle-accurate on the RTL (ideal 1-cycle memory, no caches, no branch predictor). Complete block3,
-56×56, every variant reproduces the golden output byte for byte. B1 and X1 are the midterm kernels; B2 and
-X1o apply the same software techniques (fused layers, register-resident depthwise) to the scalar and the
-Xqnn code, so the instruction extension is measured against optimized software:
+56×56, every variant reproduces the golden output byte for byte. B1 and X1 apply the same software techniques
+(fused layers, register-resident depthwise) to the scalar and the Xqnn code, so the instruction extension is measured
+against optimized software (names as in the table at the top; CSV labels in brackets):
 
 | Variant | Cycles | Instructions | CPI | Speedup vs B0 |
 |---|---:|---:|---:|---:|
-| B0 (scalar RV64IMC) | 176,082,316 | 142,846,308 | 1.233 | 1.00× |
-| B1 (B0 + software depthwise split) | 166,860,704 | 130,912,170 | 1.275 | 1.06× |
-| B2 (optimized scalar software) | 59,093,939 | 50,870,617 | 1.162 | 2.98× |
-| X1 (Xqmac8 + Xqrequant + B1 depthwise) | 69,839,352 | 53,843,942 | 1.297 | 2.52× |
-| X1m (Xqmac8 only, optimized software, scalar requantize) | 23,048,596 | 18,730,835 | 1.231 | 7.64× |
-| X1o (Xqmac8 + Xqrequant + optimized software) | 15,903,974 | 13,971,880 | 1.138 | **11.07×** |
+| B0 (baseline RV64IMC) | 176,082,316 | 142,846,308 | 1.233 | 1.00× |
+| B1 (software-optimized RV64IMC) [`B2`] | 59,093,939 | 50,870,617 | 1.162 | 2.98× |
+| X1⁻ (Xqmac8 only, scalar requantize) [`X1m`] | 23,048,596 | 18,730,835 | 1.231 | 7.64× |
+| X1 (Xqmac8 + Xqrequant) [`X1o`] | 15,903,974 | 13,971,880 | 1.138 | **11.07×** |
+| midterm split [`B1`] | 166,860,704 | 130,912,170 | 1.275 | 1.06× |
+| midterm Xq [`X1`] | 69,839,352 | 53,843,942 | 1.297 | 2.52× |
 
-ISA gain against matching software: X1o vs B2 = **3.72×** (expand 4.60×, project 4.89×, depthwise 2.66×; the
-residual add runs the same scalar code). The midterm X1 is slower than the optimized scalar B2 (0.85×), so the
-midterm X1 vs B1 figures mixed software and ISA gains. Kernels at 8×8: conv1x1 1,139,164 → 243,804 cycles with X1
-(4.67×); the fused 1×1 layer 519,209 (B2) → 123,016 (X1o) = 4.22×; depthwise 183,805 (B2) → 73,376 (Xqmac8) = 2.50×.
-After X1o the cycles split: expand 34%, depthwise 27%, project 27%, residual add 12%; 12.1% of cycles are lost beyond
+ISA gain against matching software: X1 vs B1 = **3.72×** (expand 4.60×, project 4.89×, depthwise 2.66×; the
+residual add runs the same scalar code). The midterm Xq kernels are slower than B1 (0.85×), so the midterm
+figures mixed software and ISA gains. Kernels at 8×8: conv1x1 1,139,164 → 243,804 cycles with the midterm Xq kernel
+(4.67×); the fused 1×1 layer 519,209 (B1) → 123,016 (X1) = 4.22×; depthwise 183,805 (B1) → 73,376 (X1) = 2.50×.
+After X1 the cycles split: expand 34%, depthwise 27%, project 27%, residual add 12%; 12.1% of cycles are lost beyond
 one per instruction (mostly taken-branch flushes, 0.36M store→load stalls). Area and Fmax are below; combining both
 gives an effective (time-domain) speedup of 3.07× (2.73× per unit area) instead of the 3.72× cycle-only figure.
 
-## Workstation synthesis (Phase 6b, done 2026-12-16 and 2026-12-18)
-
-Followed `EDA_tool/scripts/Workstation_EDA_Tutorial.md` (course-provided). Clone CV-Wally and check out the
-RTL base commit **before** applying the tutorial's file edits, then, up to and including the Design
-Compiler setup of the tutorial, and with `WALLY` set as in the tutorial:
-```
-cd ~/cvw && git checkout c78e9d24a5eb6e825d63a83e1f2e94560d632db1   # the RTL base used here
-# ... apply the tutorial's edits (.synopsys_dc.setup, synth.tcl, wrapperGen.py, Makefile, SRAM wrappers) ...
-<copy Project/rtl and Project/scripts/rtl_sync_cvw.sh to the workstation>
-bash rtl_sync_cvw.sh ~/cvw                 # applies the Xqnn RTL, adds the derived configs
-rm -rf $WALLY/config/deriv; perl $WALLY/bin/derivgen.pl   # derivgen refuses to overwrite config/deriv
-cd $WALLY/synthDC
-# evaluated core (rv64imc, no caches): main result
-make synth DESIGN=wallypipelinedcore CONFIG=syn_sram_imc      TECH=saed32psyn FREQ=1000 USESRAM=1 MAXOPT=1 SAIFPOWER=0
-make synth DESIGN=wallypipelinedcore CONFIG=syn_sram_imc_xqnn TECH=saed32psyn FREQ=1000 USESRAM=1 MAXOPT=1 SAIFPOWER=0
-# course reference core (has caches, no M): secondary
-make synth DESIGN=wallypipelinedcore CONFIG=syn_sram_rv64gc_noAtomic      TECH=saed32psyn FREQ=1000 USESRAM=1 MAXOPT=1 SAIFPOWER=0
-make synth DESIGN=wallypipelinedcore CONFIG=syn_sram_rv64gc_noAtomic_xqnn TECH=saed32psyn FREQ=1000 USESRAM=1 MAXOPT=1 SAIFPOWER=0
-```
-Each run takes 1–3.5 h; start it with `nohup`/`tmux` (an SSH disconnect kills it). Reports are in `runs/<run>/reports/`; raw
-copies are in `results/synth/` (`round2/` main pair, `old_pair/` reference pair, see `results/synth/README.md`).
-
-**Results** (SAED32 RVT, 1000 MHz target; all runs violate the 1 GHz constraint, so Fmax is read from the reported
-critical path):
-
-| Configuration | Total cell area ($\mu m^2$) | Critical path (ns) | Fmax |
-|---|---:|---:|---:|
-| **rv64imc, stock** | 163,562.50 | 1.931079 | ≈518 MHz |
-| **rv64imc + Xqnn** | 183,956.04 | 2.333359 | ≈429 MHz |
-| Delta | **+20,393.53 (+12.47%)** | +0.402 ns (+20.8%) | −17.2% |
-| reference core, stock | 3,381,216.58 | 1.968328 | ≈508 MHz |
-| reference core + Xqnn | 3,390,499.70 | 2.379758 | ≈420 MHz |
-| Delta | +9,283.12 (+0.27%) | +0.411 ns (+20.9%) | −17.3% |
-
-On the evaluated core the two custom instructions cost +12.5% area (+19.9k µm² combinational, +65 flops) and their
-single-cycle Execute-stage datapaths (`xqmac8`'s 8-lane MAC tree, `xqrequant`'s multiply/round/shift/saturate) become the
-new critical path (the Xqnn path shows a 5-deep full-adder chain, the stock path none), cutting Fmax by about a sixth. The
-3.72× cycle speedup (REPORT.md 6.2) becomes **3.07×** in time and **2.73×** per unit area (3.30× in cycles). The
-reference core shows the same +20.9% timing cost; its +0.27% area is only small because caches dominate its area.
 Caveat: the synthesis frame is bus-based with caches off, not the on-chip IROM/DTIM of the Verilator runs.
 The obvious first attempt, `syn_rv64imc` (derived from `syn_rv64i`, IROM/DTIM, `USESRAM=0`), synthesizes to an
 empty design ("zero cell area": nothing drives the memories); the shipped `syn_sram_imc` derives from the working course frame.
@@ -223,4 +200,4 @@ empty design ("zero cell area": nothing drives the memories); the shipped `syn_s
 
 Project spec: [rv64imc_quantized_nn_term_project.md](rv64imc_quantized_nn_term_project.md)
 
-Incremental evaluation (Xqmac8 first, then Xqrequant): B2 59.09 M → X1m 23.05 M (2.56×) → X1o 15.90 M (a further 1.45×); see REPORT.md 6.2.
+Incremental evaluation (Xqmac8 first, then Xqrequant): B1 59.09 M → X1⁻ 23.05 M (2.56×) → X1 15.90 M (a further 1.45×); see REPORT.md 6.2.

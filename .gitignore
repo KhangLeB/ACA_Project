@@ -25,6 +25,7 @@ slides/MidtermProject1.pptx
 slides/presenter_script_en.md
 slides/slide_outline_en.md
 slides/slide_outline_en.pdf
+slides/pptx_extract/
 
 
 # LaTeX build products of report/ (main.pdf and figures/*.pdf are kept as deliverables)
@@ -33,3 +34,6 @@ slides/slide_outline_en.pdf
 *.fls
 *.fdb_latexmk
 *.tgz
+*.nav
+*.snm
+*.toc

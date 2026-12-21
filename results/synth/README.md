@@ -22,6 +22,6 @@ course's bus-based frame, same flow settings (`USESRAM=1 MAXOPT=1 FREQ=1000`). R
 | syn_sram_imc_xqnn | 183,956.035652 | 145,950.32 | 38,005.71 | 2.333359 | -1.362041 | 61,227 | 5,653 |
 
 Delta: area +20,393.53 um^2 (+12.47%), crit. path +20.8%, Fmax 517.8 -> 428.6 MHz (-17.2%), leaf cells +12.1%.
-Time-adjusted speedup X1o/B2 = 3.7157 x 1.931079/2.333359 = 3.075; per area 3.30 (cycles) / 2.73 (time).
+Time-adjusted speedup X1/B1 (CSV labels X1o/B2) = 3.7157 x 1.931079/2.333359 = 3.075; per area 3.30 (cycles) / 2.73 (time).
 Macro area is 0 in both. The Xqnn critical path has 5 consecutive FADD cells (multiplier tree); the stock path has none.
 (`syn_rv64imc`, derived from `syn_rv64i` with IROM/DTIM, synthesized to an empty design - "zero cell area" - and is not kept.)

@@ -564,3 +564,86 @@ base for the final report's measurement -> architecture -> evaluation narrative.
 - Requantize per output element (RTL, 4,608 outputs): instructions 19.2 (scalar) / 11.2 (xqrequant) / 13.3 (fused scalar) / 5.8 (fused xqrequant);
   cycles 27.2 / 13.2 / 18.3 / 6.9. Cross-check Spike vs RTL kernel instruction counts: conv/depthwise/fused rows agree within 383 instr (0.2%);
   requantize B0 differs by 4.8% (Spike 84,096 vs RTL 88,331), cause not isolated (suspected data-dependent saturate branches), RTL counts used.
+
+## 2026-12-22 — configuration names aligned with the project spec; report, slides and figures simplified
+- The final report, slides and front documents now use the spec's required configuration names: B0 = baseline RV64IMC,
+  B1 = software-optimized RV64IMC, X1 = B1 software + Xqmac8 + Xqrequant, X2 = X1 + Xqld8pi (Spike only), plus
+  X1⁻ = X1 without Xqrequant for the incremental evaluation. Mapping to the labels used in this log, the scripts and the
+  CSV files: B1 = `B2`, X1 = `X1o`, X1⁻ = `X1m`; the midterm kernels `B1` and `X1` are called "midterm split" and
+  "midterm Xq". No measurement was re-run or changed; only labels.
+- `report/figures/pipeline.tex` redrawn as a simplified diagram (5 stages, register file with the added rd read port,
+  forwarding with ForwardCE, Xqnn unit beside the ALU, XqE result mux, hazard unit); stock details (MDU, CSRs, branch
+  compare, immediate extend, store-data path, internal Xqnn datapath) were removed. `report/figures/cycles.tex` now shows
+  B0, B1, X1⁻, X1.
+- Report: references section removed (user request), IEEE keywords and PDF metadata added, Table "Design-space summary"
+  added, 6 pages. Slides: `slides/final_slides.pptx` added (speaker notes), title page shows the student ID.
+
+## 2026-12-23 — slides: explanations added, author name
+- Slides (`final_slides.tex`/`.pdf` and `final_slides.pptx`, now 10 pages: title + 9 content slides) gained two explanation
+  slides: "Why a third register-file read port?" (`xqmac8` reads rs1, rs2 and the old rd; alternatives: dedicated
+  accumulator register, two-cycle read) and "Instruction evaluation: xqmac8 and xqrequant" (per-instruction table:
+  Spike kernel instructions, MAC/instr and per-output costs, RTL kernel cycles, block-level 2.56x / 1.45x, and the fused 1x1
+  layer step by step 445,787 -> 158,024 -> 105,952). The X2 slide now explains
+  `xqld8pi` (semantics, motivation, +1.6% / -12.0% result, second write port). The chart caption states why X2 has no bar
+  (no RTL, no cycle count); the report's Fig. 2 caption says the same. "Thank you / Questions" removed.
+- Author shown as 黎家康 in report, slides and script. The "replaces ~18 scalar instructions" phrase was dropped from the
+  slides in favour of the measured per-element numbers (Spike B0 requantize is 18.2 instructions per output, RTL 19.2).
+- Presenter script re-timed for the 9 content slides (sum 8:00). No measurement changed.
+- Report (`report/main.tex`, now 7 pages) and `REPORT.md` received the same explanations: why `xqmac8` needs a third
+  register-file read port (it reads rs1, rs2 and the old rd; alternatives and their costs), the purpose of `xqrequant`
+  (19.2 instructions / 27.2 cycles per output in scalar code), and what `xqld8pi` replaces (`ld` + `addi`; 5 operands per
+  8-byte chunk). The report's author block now shows the student ID instead of the university name, as on the slides.
+  `REPORT.md` §4 no longer says synthesis "confirms" which instruction limits the clock: the retimed register names do
+  not identify it, so it now says the result is consistent with the single-cycle datapath, as the report does.
+- Slides restructured around midterm -> final (beamer and pptx, 11 pages: title + 10 content slides):
+  1 midterm recap (Spike instruction counts from `slides/MidtermProject.pptx` / `results/phase4_instruction_mix.csv`,
+  column `total`: conv 1x1 970K -> 235K 4.13x and requantize 85K -> 55K 1.55x with "X1 (midterm)", depthwise
+  840K -> 695K 1.21x with "B1 (midterm)", with a box defining the midterm labels), 2 the two instructions, 3 final-phase
+  goals and a configuration table that puts the midterm labels (RTL `B1` 166.9 M, `X1` 69.8 M cycles) next to the spec
+  ones (B1 59.1 M, X1- 23.0 M, X1 15.9 M) to show why B1/X1 follow the spec in the final phase, 4 third read port,
+  5 microarchitecture, 6 RTL cycles + verification box, 7 instruction evaluation, 8 cost, 9 X2, 10 conclusion. The
+  "Problem" slide was folded into slides 1 and 3. Each data slide names its source file. Presenter script rewritten for
+  the new order (about 7:25). No measurement changed.
+- Slides trimmed (10 pages: title + 9 content slides): the separate "third read port" slide was folded into a short box
+  on the microarchitecture slide, the RTL-results slide now comes before the microarchitecture slide, the midterm-label
+  note and all per-slide source lines were removed (sources stay in `slides/presenter_script_final.md`). Script
+  re-timed to about 7:10. No measurement changed.
+- Slide text corrected: "X1 (midterm)" uses `xqmac8` only in the 1x1 layers and keeps the midterm split kernel for
+  depthwise (with `xqrequant` in its requantize step), as recorded in the Phase 6 block table above; it is no longer
+  described as "B0 kernels with no other change". Midterm table rows now name the layer (expand 24->72, depthwise 72 ch,
+  requantize 72 ch). Slides 6-8 (instruction evaluation, cost, X2) simplified to the main numbers only.
+- Slide 1 gained a small diagram of the four layers of the block (expand 24->72, depthwise 72 ch, project 72->24,
+  residual add; requantize at the end of each layer). The conclusion no longer repeats the midterm number or the
+  "co-design" line. Script re-timed to about 7:20.
+- Instruction evaluation moved before the microarchitecture slide (order: result -> instruction evaluation ->
+  microarchitecture). Slide 3 no longer lists the midterm B1/X1 rows or the "why redefined" note; the midterm labels
+  stay on slide 1 only. Hand edits made in `final_slides.pptx` (slide 1 "skip connection", slide 3 X2/8x8 mentions,
+  slide 4 caption and "midterm's open issue") copied to the beamer source. Script re-timed to about 7:05.
+- X1⁻ removed from the slides (configuration table, cycle chart, instruction-evaluation slide, notes, scripts and the
+  related Q&A); the slides compare B1 and X1 directly. The slide chart is `slides/cycles_slides.tex` (copy of
+  `report/figures/cycles.tex` without the X1⁻ bar); the report and its figure keep X1⁻. Slide 3 gained one note:
+  the final B1 is not the midterm B1 (midterm: depthwise branch removal only; final: every layer optimized, per
+  DESIGN.md "Software-optimized kernels"). No measurement changed.
+- Slides 6-9 (microarchitecture, cost, X2, conclusion) simplified to one message each: the third read port in two
+  sentences; area and Fmax only (critical path, per-area 2.73x and the fix moved to the script/Q&A); X2 as what it
+  does, its result and why it is not in RTL; conclusion as three numbers plus next step. Script re-timed to about 6:35.
+- `final_slides.pptx` restyled to the look of the beamer PDF (seahorse colours sampled from the PDF: D6D6EF title bar,
+  257DE0 frame titles, 3333B3 block titles, red alert title, booktabs tables, no block backgrounds); the conclusion
+  uses the same bullets as the PDF. The cost table again shows the critical path (1.931 -> 2.333 ns, +20.8 %), in
+  both the PDF and the PPTX, since the 3.07x time speedup is computed from it. Checked by exporting the PPTX to PDF
+  with PowerPoint.
+- `final_slides.pptx` theme changed again to a clean light theme (white slides, navy titles, light-grey content
+  cards, navy table header, light-red card for "Not built in RTL", navy title slide); content unchanged and equal to
+  the PDF. Checked by exporting the PPTX to PDF with PowerPoint.
+- Slide 6 uses a simpler pipeline figure, `slides/pipeline_slides.tex`, limited to what DESIGN.md ("CV-Wally RTL
+  implementation") states: five stages, the custom-0 decode (XqE), the third register-file read port (rd), the Xqnn
+  unit next to the ALU (one cycle) and the XqE result mux; Memory/Writeback drawn as unchanged. The detailed figure
+  stays in the report (`report/figures/pipeline.tex`).
+- The "Instruction evaluation" slide was removed (beamer, pptx, notes, scripts); slides renumbered, now 9 pages
+  (title + 8 content slides), script about 5:55. The per-instruction kernel numbers stay in the report and README.
+
+## 2026-12-24 — course name removed from the title pages
+- The line "Advanced Computer Architecture" was removed from the report's author block (`report/main.tex`, now
+  "Student ID ... / Term Project, Final Report"; `main.pdf` rebuilt, still 7 pages), from the header of `REPORT.md`
+  and from the title page of the slides (`final_slides.tex`/`.pdf`, `final_slides.pptx`). Midterm files and folder
+  paths are unchanged.

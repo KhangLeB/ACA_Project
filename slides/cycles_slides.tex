@@ -1,0 +1,34 @@
+% Block3 (56x56) cycles per layer on CV-Wally RTL, from results/phase6_rtl_cycles.csv.
+% Slide version (no X1-minus bar). Standalone: pdflatex cycles_slides.tex
+\documentclass[tikz,border=4pt]{standalone}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\begin{document}
+\begin{tikzpicture}[font=\sffamily\footnotesize]
+\definecolor{s1}{HTML}{257DE0}\definecolor{s2}{HTML}{F47230}
+\definecolor{s3}{HTML}{00B894}\definecolor{s4}{HTML}{F2A600}
+\begin{axis}[
+  ybar stacked, bar width=17pt, width=8.8cm, height=5.8cm,
+  ymin=0, ymax=225, enlarge x limits=0.2,
+  ylabel={Cycles ($\times 10^{6}$)},
+  symbolic x coords={B0,B1,X1}, xtick=data,
+  axis line style={draw=black!45}, tick style={draw=black!45},
+  ymajorgrids, grid style={draw=black!12},
+  axis x line*=bottom, axis y line*=left,
+  every axis plot/.append style={draw=white, line width=0.8pt},
+  legend style={draw=none, font=\sffamily\scriptsize, at={(0.98,0.98)}, anchor=north east,
+                legend columns=1, cells={anchor=west}},
+  reverse legend,
+]
+\addplot[fill=s1] coordinates {(B0,63.576) (B1,25.020) (X1,5.441)};
+\addplot[fill=s2] coordinates {(B0,50.488) (B1,11.269) (X1,4.240)};
+\addplot[fill=s3] coordinates {(B0,57.352) (B1,20.848) (X1,4.267)};
+\addplot[fill=s4] coordinates {(B0,4.666)  (B1,1.957)   (X1,1.957)};
+\legend{expand 1$\times$1, depthwise 3$\times$3, project 1$\times$1, residual add}
+\tikzset{tot/.style={above, align=center, font=\sffamily\scriptsize}}
+\node[tot] at (axis cs:B0,176.08) {176.1\\1.00$\times$};
+\node[tot] at (axis cs:B1,59.09)  {59.1\\2.98$\times$};
+\node[tot] at (axis cs:X1,15.90) {15.9\\\textbf{11.07$\times$}};
+\end{axis}
+\end{tikzpicture}
+\end{document}

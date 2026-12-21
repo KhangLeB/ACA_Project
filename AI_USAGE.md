@@ -133,3 +133,26 @@ repo structure.
   speedup, 3.30/2.73 per area) are arithmetic on those numbers. An earlier estimate by the AI (~5-7% area overhead) was wrong; the measured value is 12.5%.
   The statement that the Xqnn critical path is "consistent with" the multiplier/adder tree rests on the cell types in `timing.rep`
   (retimed register names do not identify the instruction).
+
+## Report/slide restructuring to the spec's configuration names (2026-12-22)
+- Tool: Claude Code (agent mode). Scope: renamed the configurations in `report/main.tex`, `slides/final_slides.tex`,
+  `slides/final_slides.pptx` (generated with python-pptx), `slides/presenter_script_final.md`, `REPORT.md`, `README.md`,
+  `DESIGN.md` to B0/B1/X1/X2 (+X1⁻) as required by the project spec, redrew `report/figures/pipeline.tex` as a simplified
+  diagram limited to what the RTL description already states, and added an IEEE-style keyword list, a design-space
+  summary table and PDF metadata to the report. No numbers were changed; scripts and CSV files keep their original labels.
+
+## Slide explanations and author name (2026-12-23)
+- Tool: Claude Code (agent mode). Scope: added the "third read port", "Instruction evaluation: xqmac8 and xqrequant" and rewritten X2 slides to
+  `slides/final_slides.tex` and `slides/final_slides.pptx`, updated the speaker notes and `slides/presenter_script_final.md`,
+  set the author name, and cross-checked every number on the slides and in the script against `report/main.tex`,
+  `REPORT.md` and `README.md` (all found). Content is limited to what the report, DESIGN.md and the measured tables state.
+- Same day: restructured both slide files around midterm recap -> two instructions -> final-phase configurations
+  (midterm B1/X1 labels shown next to the spec definitions, with RTL cycles from `results/phase6_rtl_cycles.csv`), added
+  source lines and a verification box, and rewrote `slides/presenter_script_final.md`. Every number was checked against
+  the midterm deck, the CSV files, `report/main.tex` and `REPORT.md`.
+- Same day, later: reordered and simplified the slides (result -> instruction evaluation -> microarchitecture -> cost -> X2 ->
+  conclusion), removed X1⁻ and the midterm B1/X1 rows from the final-phase slides (the report keeps X1⁻), added a one-line
+  note that the final B1 differs from the midterm B1, made a slide copy of the cycle chart (`slides/cycles_slides.tex`),
+  restored the critical path in the cost table, copied hand edits made in the `.pptx` back to the beamer source, restyled the
+  `.pptx`, updated speaker notes and scripts, and re-checked every number against the source documents (all found except
+  roundings). The rendered `.pptx` was checked by exporting it to PDF with PowerPoint.
